@@ -35,7 +35,7 @@ pub mod stream;
 use std::{
     borrow::Cow,
     fs::{self, OpenOptions},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -53,6 +53,38 @@ const IO_BUF_SIZE: usize = 64 * 1024;
 const DECODED_BUF_SIZE: usize = 128;
 const HEX_MAP: [u8; 256] = gen_hex_map();
 const HEX_INVALID: u8 = 0xff;
+const PAIR_INVALID: u16 = 0x100;
+const PAIR_SPACE: u16 = 0x200;
+static HEX_PAIR_MAP: [u16; 65536] = gen_hex_pair_map();
+
+/// Map two ASCII hex digits (indexed as `h1 | h2 << 8`) to the decoded byte plus flags for
+/// invalid pairs and `%20`.
+// The table is evaluated at compile time; the local array never exists at runtime.
+#[allow(clippy::large_stack_arrays)]
+const fn gen_hex_pair_map() -> [u16; 65536] {
+    let mut map = [PAIR_INVALID; 65536];
+    let mut h1 = 0usize;
+    while h1 < 256 {
+        let v1 = HEX_MAP[h1];
+        if v1 != HEX_INVALID {
+            let mut h2 = 0usize;
+            while h2 < 256 {
+                let v2 = HEX_MAP[h2];
+                if v2 != HEX_INVALID {
+                    let decoded = (v1 << 4) | v2;
+                    let mut entry = decoded as u16;
+                    if decoded == b' ' {
+                        entry |= PAIR_SPACE;
+                    }
+                    map[h1 | (h2 << 8)] = entry;
+                }
+                h2 += 1;
+            }
+        }
+        h1 += 1;
+    }
+    map
+}
 
 const fn gen_hex_map() -> [u8; 256] {
     let mut map = [HEX_INVALID; 256];
@@ -70,23 +102,20 @@ const fn gen_hex_map() -> [u8; 256] {
     map
 }
 
-#[inline]
-#[cold]
-fn cold() {}
-
-#[inline]
-fn likely(b: bool) -> bool {
-    if !b {
-        cold();
-    }
-    b
+/// Decode the two hex digits at `bytes[i + 1..i + 3]` where `bytes[i]` is `%`.
+#[inline(always)]
+fn decode_escape_entry(bytes: &[u8], i: usize) -> u16 {
+    // SAFETY: callers verified `i + 2 < bytes.len()`, so the unaligned pair is in bounds.
+    let word = unsafe { bytes.as_ptr().add(i + 1).cast::<u16>().read_unaligned() };
+    let index = u16::from_le(word) as usize;
+    // SAFETY: `index` came from a `u16`, so it is below `HEX_PAIR_MAP.len()`.
+    unsafe { *HEX_PAIR_MAP.get_unchecked(index) }
 }
 
+/// Low byte of a valid escape entry.
 #[inline(always)]
-fn decode_hex_pair(h1: u8, h2: u8) -> Option<u8> {
-    let v1 = unsafe { *HEX_MAP.get_unchecked(h1 as usize) };
-    let v2 = unsafe { *HEX_MAP.get_unchecked(h2 as usize) };
-    if likely((v1 | v2) != HEX_INVALID) { Some((v1 << 4) | v2) } else { None }
+fn decoded_byte(entry: u16) -> u8 {
+    entry.to_le_bytes()[0]
 }
 
 #[inline(always)]
@@ -134,20 +163,34 @@ impl<'a> CowWriter<'a> {
 
 impl Write for CowWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
         if let Some(buf) = &mut self.buf {
             buf.extend_from_slice(data);
         } else {
             let end = self.matched + data.len();
-            if end <= self.input.len() && &self.input[self.matched..end] == data {
+            // The engine mostly writes subslices of the input; pointer equality proves the
+            // bytes match without reading them again.
+            let same = end <= self.input.len()
+                && (data.as_ptr() == self.input.as_ptr().wrapping_add(self.matched)
+                    || &self.input[self.matched..end] == data);
+            if same {
                 self.matched = end;
             } else {
                 let mut buf = Vec::with_capacity(self.input.len().max(end));
-                buf.extend_from_slice(&self.input[..self.matched]);
+                if self.matched > 0 {
+                    buf.extend_from_slice(&self.input[..self.matched]);
+                }
                 buf.extend_from_slice(data);
                 self.buf = Some(buf);
             }
         }
         Ok(data.len())
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write(data).map(|_| ())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -166,6 +209,39 @@ fn emit<W: Write + ?Sized, O: Observer>(
         capture.extend_from_slice(bytes);
     }
     Ok(())
+}
+
+/// Emit the first `len` bytes of the decoded-byte buffer.
+///
+/// Callers keep `len <= DECODED_BUF_SIZE`; using an unchecked slice lets a no-op writer drop the
+/// buffer bookkeeping entirely.
+#[inline(always)]
+fn emit_decoded<W: Write + ?Sized, O: Observer>(
+    writer: &mut W,
+    capture: &mut Vec<u8>,
+    buf: &[u8; DECODED_BUF_SIZE],
+    len: usize,
+) -> Result<()> {
+    // SAFETY: `len` never exceeds the buffer length.
+    emit::<W, O>(writer, capture, unsafe { buf.get_unchecked(..len) })
+}
+
+/// Append one byte to the decoded-byte buffer; callers keep `len < DECODED_BUF_SIZE`.
+#[inline(always)]
+fn push_decoded(buf: &mut [u8; DECODED_BUF_SIZE], len: usize, byte: u8) {
+    // SAFETY: `len` is below the buffer length.
+    unsafe {
+        *buf.get_unchecked_mut(len) = byte;
+    }
+}
+
+/// Write one decoded byte at `index`; callers keep `index` in bounds.
+#[inline(always)]
+fn write_decoded(data: &mut [u8], index: usize, byte: u8) {
+    // SAFETY: callers decode in place behind the read cursor, so the index is in bounds.
+    unsafe {
+        *data.get_unchecked_mut(index) = byte;
+    }
 }
 
 /// Decode one URL body (no URL scanning) into `writer`.
@@ -203,7 +279,9 @@ fn decode_url_to_writer<
         let byte = url[i];
         if byte == b'%' {
             if i + 2 < len {
-                if let Some(mut decoded) = decode_hex_pair(url[i + 1], url[i + 2]) {
+                let entry = decode_escape_entry(url, i);
+                if entry & PAIR_INVALID == 0 {
+                    let mut decoded = decoded_byte(entry);
                     if KEEP_SPACE && decoded == b' ' {
                         i += 3;
                         continue;
@@ -211,30 +289,29 @@ fn decode_url_to_writer<
                     changed = true;
                     if i > literal_start {
                         if decoded_len > 0 {
-                            emit::<W, O>(writer, &mut capture, &decoded_buf[..decoded_len])?;
+                            emit_decoded::<W, O>(writer, &mut capture, &decoded_buf, decoded_len)?;
                             decoded_len = 0;
                         }
                         emit::<W, O>(writer, &mut capture, &url[literal_start..i])?;
                     }
                     // Consecutive escapes share one literal boundary.
                     loop {
-                        if decoded_len == DECODED_BUF_SIZE {
+                        if decoded_len >= DECODED_BUF_SIZE {
                             emit::<W, O>(writer, &mut capture, &decoded_buf)?;
                             decoded_len = 0;
                         }
-                        decoded_buf[decoded_len] = decoded;
+                        push_decoded(&mut decoded_buf, decoded_len, decoded);
                         decoded_len += 1;
                         i += 3;
                         if i + 2 >= len || url[i] != b'%' {
                             break;
                         }
-                        let Some(next) = decode_hex_pair(url[i + 1], url[i + 2]) else {
-                            break;
-                        };
-                        if KEEP_SPACE && next == b' ' {
+                        let entry = decode_escape_entry(url, i);
+                        let bad = if KEEP_SPACE { PAIR_INVALID | PAIR_SPACE } else { PAIR_INVALID };
+                        if entry & bad != 0 {
                             break;
                         }
-                        decoded = next;
+                        decoded = decoded_byte(entry);
                     }
                     literal_start = i;
                     continue;
@@ -247,7 +324,7 @@ fn decode_url_to_writer<
         } else if PLUS_AS_SPACE && byte == b'+' {
             changed = true;
             if decoded_len > 0 {
-                emit::<W, O>(writer, &mut capture, &decoded_buf[..decoded_len])?;
+                emit_decoded::<W, O>(writer, &mut capture, &decoded_buf, decoded_len)?;
                 decoded_len = 0;
             }
             if i > literal_start {
@@ -260,7 +337,7 @@ fn decode_url_to_writer<
             // Flush pending decoded bytes before scanning past literal bytes so the buffer
             // length is not live across the memchr call.
             if decoded_len > 0 {
-                emit::<W, O>(writer, &mut capture, &decoded_buf[..decoded_len])?;
+                emit_decoded::<W, O>(writer, &mut capture, &decoded_buf, decoded_len)?;
                 decoded_len = 0;
             }
             match find_special::<PLUS_AS_SPACE>(&url[i..]) {
@@ -271,7 +348,7 @@ fn decode_url_to_writer<
     }
 
     if decoded_len > 0 {
-        emit::<W, O>(writer, &mut capture, &decoded_buf[..decoded_len])?;
+        emit_decoded::<W, O>(writer, &mut capture, &decoded_buf, decoded_len)?;
     }
     if literal_start < len {
         emit::<W, O>(writer, &mut capture, &url[literal_start..len])?;
@@ -349,23 +426,28 @@ fn decode_to_writer_inner<
 
     while pos < len {
         let Some(m) = scanner.next_match(input, pos) else {
-            writer.write_all(&input[pos..]).context(WriteOutputSnafu)?;
+            // SAFETY: `pos <= input.len()`.
+            writer
+                .write_all(unsafe { input.get_unchecked(pos..) })
+                .context(WriteOutputSnafu)?;
             break;
         };
+        // SAFETY: the scanner returns ordered indices inside `input`, with
+        // `pos <= m.start <= m.valid_end <= m.raw_end <= input.len()`.
         if m.start > pos {
             writer
-                .write_all(&input[pos..m.start])
+                .write_all(unsafe { input.get_unchecked(pos..m.start) })
                 .context(WriteOutputSnafu)?;
         }
         changed |= decode_url_to_writer::<KEEP_SPACE, PLUS_AS_SPACE, STRICT, W, O>(
-            &input[m.start..m.valid_end],
+            unsafe { input.get_unchecked(m.start..m.valid_end) },
             writer,
             observer,
             m.start,
         )?;
         if m.valid_end < m.raw_end {
             writer
-                .write_all(&input[m.valid_end..m.raw_end])
+                .write_all(unsafe { input.get_unchecked(m.valid_end..m.raw_end) })
                 .context(WriteOutputSnafu)?;
         }
         pos = m.raw_end;
@@ -432,8 +514,9 @@ fn decode_in_place_inner<
     let scanner = options.url.scanner();
     let len = data.len();
     let mut r = 0;
-    // `pending` is the source start of literal bytes not yet moved to `written`;
-    // `written <= pending <= r` keeps decoding writes behind unread source bytes.
+    // `pending` is the source start of literal bytes not yet moved to `written`.
+    // Escape runs write decoded bytes behind the read cursor and advance `pending` at run end,
+    // so `written <= pending` holds at every `flush_literal` call.
     let mut written = 0;
     let mut pending = 0;
     let mut changed = false;
@@ -455,7 +538,9 @@ fn decode_in_place_inner<
             let byte = data[i];
             if byte == b'%' {
                 if i + 2 < m.valid_end {
-                    if let Some(mut decoded) = decode_hex_pair(data[i + 1], data[i + 2]) {
+                    let entry = decode_escape_entry(data, i);
+                    if entry & PAIR_INVALID == 0 {
+                        let decoded = decoded_byte(entry);
                         if KEEP_SPACE && decoded == b' ' {
                             i += 3;
                             continue;
@@ -463,22 +548,24 @@ fn decode_in_place_inner<
                         flush_literal(data, &mut written, &mut pending, i);
                         url_changed = true;
                         // Consecutive escapes have no literal bytes between them.
+                        write_decoded(data, written, decoded);
+                        written += 1;
+                        i += 3;
                         loop {
-                            data[written] = decoded;
-                            written += 1;
-                            pending = i + 3;
-                            i += 3;
                             if i + 2 >= m.valid_end || data[i] != b'%' {
                                 break;
                             }
-                            let Some(next) = decode_hex_pair(data[i + 1], data[i + 2]) else {
-                                break;
-                            };
-                            if KEEP_SPACE && next == b' ' {
+                            let entry = decode_escape_entry(data, i);
+                            let bad =
+                                if KEEP_SPACE { PAIR_INVALID | PAIR_SPACE } else { PAIR_INVALID };
+                            if entry & bad != 0 {
                                 break;
                             }
-                            decoded = next;
+                            write_decoded(data, written, decoded_byte(entry));
+                            written += 1;
+                            i += 3;
                         }
+                        pending = i;
                         continue;
                     }
                 }
@@ -488,7 +575,7 @@ fn decode_in_place_inner<
                 i += 1;
             } else if PLUS_AS_SPACE && byte == b'+' {
                 flush_literal(data, &mut written, &mut pending, i);
-                data[written] = b' ';
+                write_decoded(data, written, b' ');
                 written += 1;
                 pending = i + 1;
                 url_changed = true;
@@ -860,6 +947,19 @@ fn decode_file_atomic<O: Observer>(
     Ok(FileOutcome { changed })
 }
 
+#[cfg(unix)]
+fn write_all_at_start(file: &fs::File, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(data, 0)
+}
+
+#[cfg(not(unix))]
+fn write_all_at_start(file: &fs::File, data: &[u8]) -> io::Result<()> {
+    let mut writer = file;
+    std::io::Seek::seek(&mut writer, std::io::SeekFrom::Start(0))?;
+    writer.write_all(data)
+}
+
 fn decode_file_in_place<O: Observer>(
     path: &Path,
     input: OpenedInput,
@@ -874,13 +974,7 @@ fn decode_file_in_place<O: Observer>(
         let outcome = decode_in_place_with_observer(&mut buf, &options.decode, observer)?;
         if outcome.changed {
             if writable {
-                let mut writer = &file;
-                writer
-                    .seek(SeekFrom::Start(0))
-                    .context(WriteBackSnafu { path })?;
-                writer
-                    .write_all(&buf[..outcome.len])
-                    .context(WriteBackSnafu { path })?;
+                write_all_at_start(&file, &buf[..outcome.len]).context(WriteBackSnafu { path })?;
                 file.set_len(outcome.len as u64)
                     .context(WriteBackSnafu { path })?;
             } else {
