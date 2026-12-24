@@ -1,7 +1,7 @@
 #![cfg(feature = "bin")]
 use std::{
     io::{self, Write as _},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -43,20 +43,26 @@ struct Cli {
 
 #[inline]
 fn in_exclude(exclude: &[PathBuf], path: &Path) -> bool {
+    let comps: Vec<_> = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
     exclude.iter().any(|p| {
-        if path.starts_with(p) {
-            return true;
+        let pat: Vec<_> = p
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        if pat.is_empty() {
+            return false;
         }
-        // A relative exclude entry also matches when it appears as a
-        // contiguous component sequence anywhere inside the path, so that
-        // e.g. "node_modules" excludes nested directories and works even
-        // when the glob pattern yields absolute paths.
-        if p.is_relative() {
-            let pat: Vec<_> = p.components().collect();
-            let comps: Vec<_> = path.components().collect();
-            return !pat.is_empty() && comps.windows(pat.len()).any(|w| w == pat.as_slice());
+        if !p.is_relative() {
+            return comps.starts_with(&pat);
         }
-        false
+        // A relative exclude entry matches when it appears as a contiguous
+        // component sequence anywhere inside the path, so that e.g.
+        // "node_modules" excludes nested directories and works even when the
+        // glob pattern yields absolute paths.
+        comps.windows(pat.len()).any(|w| w == pat.as_slice())
     })
 }
 
@@ -119,9 +125,8 @@ fn process_directory(
 ) -> Result<(), snafu::Whatever> {
     let mut paths = Vec::new();
     for pattern in files {
-        for path in
-            (glob(pattern).with_whatever_context(|e| format!("Glob pattern error: {e}"))?).flatten()
-        {
+        for entry in glob(pattern).with_whatever_context(|e| format!("Glob pattern error: {e}"))? {
+            let path = entry.with_whatever_context(|e| format!("Glob traversal error: {e}"))?;
             if path.is_file() && !in_exclude(exclude, &path) {
                 paths.push(path);
             }
@@ -200,6 +205,26 @@ mod tests {
         let exclude: Vec<PathBuf> = vec![PathBuf::from("fi")];
         let pattern = PathBuf::from("file.txt");
         assert!(!in_exclude(&exclude, &pattern));
+
+        let exclude: Vec<PathBuf> = vec![PathBuf::from("node_modules")];
+        assert!(in_exclude(
+            &exclude,
+            Path::new("/tmp/project/node_modules/pkg/a.js")
+        ));
+        assert!(!in_exclude(
+            &exclude,
+            Path::new("/tmp/project/node_modules_extra/a.js")
+        ));
+
+        let exclude: Vec<PathBuf> = vec![PathBuf::from("./path/to")];
+        assert!(in_exclude(&exclude, Path::new("path/to/file.txt")));
+        assert!(in_exclude(&exclude, Path::new("./path/to/file.txt")));
+
+        let exclude: Vec<PathBuf> = vec![PathBuf::from("path/to/")];
+        assert!(in_exclude(&exclude, Path::new("path/to/file.txt")));
+
+        let exclude: Vec<PathBuf> = vec![PathBuf::from("")];
+        assert!(!in_exclude(&exclude, Path::new("file.txt")));
     }
 
     #[test]
@@ -242,5 +267,35 @@ mod tests {
 
         let expected = decode_str(test_str, &DecodeOptions::new()).unwrap();
         assert_eq!(fs::read_to_string(&t1).unwrap(), expected);
+    }
+
+    #[test]
+    fn escape_space_dry_run_leaves_file_unchanged() {
+        let input = "https://a.com/%20%41";
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("a.txt");
+        fs::write(&path, input).unwrap();
+        let pattern = path.to_string_lossy().to_string();
+        let decode = DecodeOptions::new().with_space(SpaceMode::KeepEncoded);
+
+        process_directory(
+            std::slice::from_ref(&pattern),
+            &[],
+            &FileOptions::new()
+                .with_decode(decode.clone())
+                .with_dry_run(true),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), input);
+
+        process_directory(
+            &[pattern],
+            &[],
+            &FileOptions::new().with_decode(decode),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "https://a.com/%20A");
     }
 }

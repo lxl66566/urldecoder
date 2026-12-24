@@ -69,7 +69,7 @@ impl CharSet {
     }
 
     /// Insert `byte` into the set.
-    pub fn insert(&mut self, byte: u8) {
+    pub const fn insert(&mut self, byte: u8) {
         let idx = byte as usize;
         self.0[idx >> 5] |= 1u32 << (idx & 31);
     }
@@ -311,9 +311,7 @@ impl UrlRule {
                         }
                     },
                     Some(b'/') => {
-                        if (*http && tail.ends_with(b"http://"))
-                            || (*https && tail.ends_with(b"https:/"))
-                        {
+                        if *https && tail.ends_with(b"https:/") {
                             7
                         } else if *http && tail.ends_with(b"http:/") {
                             6
@@ -638,7 +636,7 @@ mod tests {
             (b"http", 4),
             (b"http:", 5),
             (b"http:/", 6),
-            (b"http://", 7),
+            (b"http://", 0),
             (b"https", 5),
             (b"https:", 6),
             (b"https:/", 7),
@@ -653,5 +651,328 @@ mod tests {
         assert_eq!(tls_rule.partial_prefix_len(b"http:/"), 0);
         assert_eq!(tls_rule.partial_prefix_len(b"https:/"), 7);
         assert_eq!(tls_rule.partial_prefix_len(b"http"), 4);
+    }
+
+    fn naive_partial_http(http: bool, https: bool, tail: &[u8]) -> usize {
+        (1..=tail.len())
+            .rev()
+            .find(|&k| {
+                let suffix = &tail[tail.len() - k..];
+                (http && suffix.len() < 7 && b"http://".starts_with(suffix))
+                    || (https && suffix.len() < 8 && b"https://".starts_with(suffix))
+            })
+            .unwrap_or(0)
+    }
+
+    fn assert_partial_http_matches_naive(rule: &UrlRule, http: bool, https: bool) {
+        let alphabet = b"htps:/";
+        let mut buf = Vec::new();
+        for len in 0..=6 {
+            let mut indices = vec![0usize; len];
+            loop {
+                buf.clear();
+                buf.extend(indices.iter().map(|&i| alphabet[i]));
+                assert_eq!(
+                    rule.partial_prefix_len(&buf),
+                    naive_partial_http(http, https, &buf),
+                    "{buf:?}"
+                );
+                let mut advanced = false;
+                for slot in indices.iter_mut().rev() {
+                    *slot += 1;
+                    if *slot < alphabet.len() {
+                        advanced = true;
+                        break;
+                    }
+                    *slot = 0;
+                }
+                if len == 0 || !advanced {
+                    break;
+                }
+            }
+        }
+        for tail in [
+            b"xhttp://".as_slice(),
+            b"xhttps://",
+            b"xxhttp:/",
+            b"xxhttps:/",
+            b"http://x",
+            b"https://x",
+            b"xhttps:x",
+            b"xhttp:/",
+            b"xhttps:/",
+            b"http://",
+            b"https://",
+        ] {
+            assert_eq!(
+                rule.partial_prefix_len(tail),
+                naive_partial_http(http, https, tail),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_prefix_len_matches_naive_reference() {
+        assert_partial_http_matches_naive(&UrlRule::http(), true, true);
+        assert_partial_http_matches_naive(&UrlRule::http().with_prefixes(["http://"]), true, false);
+        assert_partial_http_matches_naive(
+            &UrlRule::http().with_prefixes(["https://"]),
+            false,
+            true,
+        );
+    }
+
+    fn custom_http(http: bool, https: bool) -> UrlRule {
+        let mut prefixes = Vec::new();
+        if http {
+            prefixes.push(CustomPrefix {
+                bytes: Arc::from(&b"http://"[..]),
+                finder: Finder::new(b"http://").into_owned(),
+            });
+        }
+        if https {
+            prefixes.push(CustomPrefix {
+                bytes: Arc::from(&b"https://"[..]),
+                finder: Finder::new(b"https://").into_owned(),
+            });
+        }
+        UrlRule {
+            prefixes: Prefixes::Custom(prefixes.into()),
+            url_chars: CharSet::DEFAULT_URL,
+            url_end_chars: CharSet::DEFAULT_URL_END,
+        }
+    }
+
+    fn naive_next_match(
+        prefixes: &[&[u8]],
+        url_chars: CharSet,
+        url_end_chars: CharSet,
+        input: &[u8],
+        from: usize,
+    ) -> Option<UrlMatch> {
+        let mut best: Option<(usize, usize)> = None;
+        for prefix in prefixes {
+            let Some(off) = input[from..]
+                .windows(prefix.len())
+                .position(|w| w == *prefix)
+            else {
+                continue;
+            };
+            let start = from + off;
+            if best.is_none_or(|(best_start, _)| start < best_start) {
+                best = Some((start, prefix.len()));
+            }
+        }
+        let (start, prefix_len) = best?;
+        let min_end = start + prefix_len;
+        let mut raw_end = min_end;
+        while raw_end < input.len() && url_chars.contains(input[raw_end]) {
+            raw_end += 1;
+        }
+        let mut valid_end = raw_end;
+        while valid_end > min_end && !url_end_chars.contains(input[valid_end - 1]) {
+            valid_end -= 1;
+        }
+        Some(UrlMatch {
+            start,
+            valid_end,
+            raw_end,
+        })
+    }
+
+    fn naive_collect(
+        prefixes: &[&[u8]],
+        url_chars: CharSet,
+        url_end_chars: CharSet,
+        input: &[u8],
+    ) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < input.len() {
+            let Some(m) = naive_next_match(prefixes, url_chars, url_end_chars, input, pos) else {
+                break;
+            };
+            out.push((m.start, m.valid_end, m.raw_end));
+            pos = m.raw_end;
+        }
+        out
+    }
+
+    fn collect(rule: &UrlRule, input: &[u8]) -> Vec<(usize, usize, usize)> {
+        let scanner = rule.scanner();
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < input.len() {
+            let Some(m) = scanner.next_match(input, pos) else {
+                break;
+            };
+            out.push((m.start, m.valid_end, m.raw_end));
+            pos = m.raw_end;
+        }
+        out
+    }
+
+    fn check_http_rules_equivalent(http: bool, https: bool) {
+        let fast = if http && https {
+            UrlRule::http()
+        } else if http {
+            UrlRule::http().with_prefixes(["http://"])
+        } else {
+            UrlRule::http().with_prefixes(["https://"])
+        };
+        let slow = custom_http(http, https);
+        let mut prefixes: Vec<&[u8]> = Vec::new();
+        if http {
+            prefixes.push(b"http://");
+        }
+        if https {
+            prefixes.push(b"https://");
+        }
+
+        let alphabet = b"htps:/a";
+        let mut buf = Vec::new();
+        for len in 0..=5 {
+            let mut indices = vec![0usize; len];
+            loop {
+                buf.clear();
+                buf.extend(indices.iter().map(|&i| alphabet[i]));
+                let expected = naive_collect(
+                    &prefixes,
+                    CharSet::DEFAULT_URL,
+                    CharSet::DEFAULT_URL_END,
+                    &buf,
+                );
+                assert_eq!(collect(&fast, &buf), expected, "fast {buf:?}");
+                assert_eq!(collect(&slow, &buf), expected, "slow {buf:?}");
+
+                let mut advanced = false;
+                for slot in indices.iter_mut().rev() {
+                    *slot += 1;
+                    if *slot < alphabet.len() {
+                        advanced = true;
+                        break;
+                    }
+                    *slot = 0;
+                }
+                if len == 0 || !advanced {
+                    break;
+                }
+            }
+        }
+        for input in [
+            b"xhttps://a.com/1)".as_slice(),
+            b"hhttp://a",
+            b"httphttp://a",
+            b"http://a.com/x, y",
+            b"https://a.com/x",
+            b"xhttp://",
+            b"xhttp:/",
+            b"HTTP://a",
+            b"http://a https://b/c, https://d! e",
+        ] {
+            let expected = naive_collect(
+                &prefixes,
+                CharSet::DEFAULT_URL,
+                CharSet::DEFAULT_URL_END,
+                input,
+            );
+            assert_eq!(collect(&fast, input), expected, "fast {input:?}");
+            assert_eq!(collect(&slow, input), expected, "slow {input:?}");
+        }
+    }
+
+    #[test]
+    fn http_fast_path_matches_custom_prefix_slow_path() {
+        check_http_rules_equivalent(true, true);
+        check_http_rules_equivalent(true, false);
+        check_http_rules_equivalent(false, true);
+    }
+
+    #[test]
+    fn default_char_tables_match_charset_membership() {
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                DEFAULT_URL_TABLE[byte as usize] != 0,
+                CharSet::DEFAULT_URL.contains(byte),
+                "url byte {byte}"
+            );
+            assert_eq!(
+                DEFAULT_URL_END_TABLE[byte as usize] != 0,
+                CharSet::DEFAULT_URL_END.contains(byte),
+                "url end byte {byte}"
+            );
+        }
+        let input = b"https://a.com/x%E5%A4%A9?q=1, y]";
+        assert_eq!(
+            scan_chars(&DEFAULT_URL_TABLE, input, 8),
+            (8..input.len())
+                .find(|&i| !CharSet::DEFAULT_URL.contains(input[i]))
+                .unwrap_or(input.len())
+        );
+    }
+
+    #[test]
+    fn custom_charset_slow_path_matches_naive_reference() {
+        let url_chars = CharSet::DEFAULT_URL.union(CharSet::from_bytes(b"[]"));
+        let url_end_chars = CharSet::DEFAULT_URL_END.union(CharSet::from_bytes(b"]"));
+        let rule = UrlRule::http()
+            .with_url_chars(url_chars)
+            .with_url_end_chars(url_end_chars);
+        for input in [
+            b"https://a.com/[%E5%A4%A9] tail".as_slice(),
+            b"https://a.com/x]",
+            b"https://a.com/[",
+            b"x https://a.com/y] z",
+            b"https://a.com/",
+        ] {
+            assert_eq!(
+                collect(&rule, input),
+                naive_collect(
+                    &[&b"http://"[..], &b"https://"[..]],
+                    url_chars,
+                    url_end_chars,
+                    input
+                ),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn charset_boundaries_consts_and_defaults() {
+        const INSERTED: CharSet = {
+            let mut set = CharSet::empty();
+            set.insert(b'a');
+            set.insert(u8::MAX);
+            set
+        };
+        assert!(INSERTED.contains(b'a'));
+        assert!(INSERTED.contains(u8::MAX));
+        assert!(!INSERTED.contains(b'b'));
+        assert!(!INSERTED.contains(0));
+
+        let mut set = CharSet::from_bytes(&[0, 31, 32, 127, 128]);
+        set.insert(200);
+        for byte in 0..=u8::MAX {
+            let want = matches!(byte, 0 | 31 | 32 | 127 | 128 | 200);
+            assert_eq!(set.contains(byte), want, "byte {byte}");
+        }
+
+        let allowed = b"-+&@#/%?=~_|!:,.;";
+        let end_allowed = b"-+&@#/%=~_|";
+        for byte in 0..=u8::MAX {
+            let alnum = byte.is_ascii_alphanumeric();
+            assert_eq!(
+                CharSet::DEFAULT_URL.contains(byte),
+                alnum || allowed.contains(&byte),
+                "default url byte {byte}"
+            );
+            assert_eq!(
+                CharSet::DEFAULT_URL_END.contains(byte),
+                alnum || end_allowed.contains(&byte),
+                "default url end byte {byte}"
+            );
+        }
     }
 }

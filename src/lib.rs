@@ -246,11 +246,11 @@ fn decode_url_to_writer<
             i += 1;
         } else if PLUS_AS_SPACE && byte == b'+' {
             changed = true;
+            if decoded_len > 0 {
+                emit::<W, O>(writer, &mut capture, &decoded_buf[..decoded_len])?;
+                decoded_len = 0;
+            }
             if i > literal_start {
-                if decoded_len > 0 {
-                    emit::<W, O>(writer, &mut capture, &decoded_buf[..decoded_len])?;
-                    decoded_len = 0;
-                }
                 emit::<W, O>(writer, &mut capture, &url[literal_start..i])?;
             }
             emit::<W, O>(writer, &mut capture, b" ")?;
@@ -985,6 +985,24 @@ mod tests {
         let out = decode_in_place(&mut buf, &opts).unwrap();
         assert!(out.changed);
         assert_eq!(&buf[..out.len], b"https://a.com/?q=hello world!");
+    }
+
+    #[test]
+    fn test_plus_after_escape() {
+        let input = "https://a.com/%41+%42";
+        let expected = "https://a.com/A B";
+        let opts = DecodeOptions::new().with_plus_as_space(true);
+
+        assert_eq!(decode_str(input, &opts).unwrap(), expected);
+        assert_eq!(decode_percent(b"%41+%42", &opts).unwrap().as_ref(), b"A B");
+
+        let mut buf = input.as_bytes().to_vec();
+        let out = decode_in_place(&mut buf, &opts).unwrap();
+        assert_eq!(&buf[..out.len], expected.as_bytes());
+
+        let mut out = Vec::new();
+        assert!(decode_to_writer(input.as_bytes(), &mut out, &opts).unwrap());
+        assert_eq!(out, expected.as_bytes());
     }
 
     #[test]

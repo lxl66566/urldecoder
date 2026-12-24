@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use snafu::ResultExt;
 
 use crate::{
-    error::{ReadInputSnafu, Result},
+    error::{Error, ReadInputSnafu, Result},
     options::{DecodeOptions, UrlScanner},
 };
 
@@ -33,6 +33,7 @@ enum ScanResult {
 pub struct StreamDecoder {
     options: DecodeOptions,
     pending: Vec<u8>,
+    consumed: usize,
     changed: bool,
     carry: Carry,
 }
@@ -44,12 +45,16 @@ impl StreamDecoder {
         Self {
             options,
             pending: Vec::new(),
+            consumed: 0,
             changed: false,
             carry: Carry::Scan,
         }
     }
 
     /// Feed one chunk and write output that further input cannot change.
+    ///
+    /// After an error, output written to `writer` is unspecified and the decoder should be
+    /// dropped.
     pub fn push<W: Write + ?Sized>(&mut self, chunk: &[u8], writer: &mut W) -> Result<()> {
         if chunk.is_empty() {
             return Ok(());
@@ -78,10 +83,11 @@ impl StreamDecoder {
             self.carry = next_carry;
             return Ok(());
         }
-        match crate::decode_to_writer(&self.pending[..cut], writer, &self.options) {
+        match decode_slice(&self.pending[..cut], writer, &self.options, self.consumed) {
             Ok(changed) => {
                 self.changed |= changed;
                 self.consume_prefix(cut);
+                self.consumed += cut;
                 self.carry = if cut == new_len { Carry::Scan } else { next_carry };
                 Ok(())
             },
@@ -95,7 +101,8 @@ impl StreamDecoder {
     /// Flush remaining bytes and report whether the whole stream changed.
     pub fn finish<W: Write + ?Sized>(mut self, writer: &mut W) -> Result<bool> {
         if !self.pending.is_empty() {
-            self.changed |= crate::decode_to_writer(&self.pending, writer, &self.options)?;
+            let changed = decode_slice(&self.pending, writer, &self.options, self.consumed)?;
+            self.changed |= changed;
             self.pending.clear();
         }
         Ok(self.changed)
@@ -109,6 +116,21 @@ impl StreamDecoder {
             self.pending.copy_within(cut.., 0);
             self.pending.truncate(len - cut);
         }
+    }
+}
+
+/// Decode `input` and report strict-mode error offsets relative to the start of the stream.
+fn decode_slice<W: Write + ?Sized>(
+    input: &[u8],
+    writer: &mut W,
+    options: &DecodeOptions,
+    base: usize,
+) -> Result<bool> {
+    match crate::decode_to_writer(input, writer, options) {
+        Err(Error::InvalidEscape { offset }) => Err(Error::InvalidEscape {
+            offset: base + offset,
+        }),
+        result => result,
     }
 }
 
@@ -152,7 +174,7 @@ pub fn decode_reader<R: Read + ?Sized, W: Write + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CharSet, UrlRule, decode_bytes};
+    use crate::{CharSet, SpaceMode, UrlRule, decode_bytes};
 
     const SAMPLE: &[u8] =
         b"a http://a.com/%E5%A4%A9 b https://b.com/%20%21) tail https://c.com/x%25y http no url";
@@ -240,6 +262,104 @@ mod tests {
         let changed = decode_reader(&mut reader, &mut out, &options).unwrap();
         assert!(changed);
         assert_eq!(out, decode_bytes(SAMPLE, &options).unwrap().as_ref());
+    }
+
+    fn chunked_options() -> Vec<DecodeOptions> {
+        let custom_chars = UrlRule::http()
+            .with_url_chars(CharSet::DEFAULT_URL.union(CharSet::from_bytes(b"[]")))
+            .with_url_end_chars(CharSet::DEFAULT_URL_END.union(CharSet::from_bytes(b"]")));
+        vec![
+            DecodeOptions::new(),
+            DecodeOptions::new().with_space(SpaceMode::KeepEncoded),
+            DecodeOptions::new().with_plus_as_space(true),
+            DecodeOptions::new()
+                .with_plus_as_space(true)
+                .with_space(SpaceMode::KeepEncoded),
+            DecodeOptions::new().with_url(UrlRule::http().with_prefixes(["ftp://"])),
+            DecodeOptions::new().with_url(custom_chars),
+        ]
+    }
+
+    #[test]
+    fn streaming_matches_whole_across_rules_and_chunkings() {
+        let sources: &[&[u8]] = &[
+            SAMPLE,
+            b"h ht htt http http: http:/ http:// https https: https:/ https:// xhttp:// xhttps:// hhttp://httphttps://",
+            b"ftp:/ ftp:// ftp://x.com/%E5%A4%A9 ftp://b/%20) ftp",
+            b"https://a.com/[%E5%A4%A9] ] [ https://b.com/%20]",
+            b"http://a/%41%20+%2B+ http://b/%ZZ%20+ + https://c/%2",
+            b"http:// http:/ https:/ %, http",
+        ];
+        for options in chunked_options() {
+            for source in sources {
+                let whole = decode_bytes(source, &options).unwrap();
+                let whole_changed = matches!(whole, std::borrow::Cow::Owned(_));
+                for chunk_size in [1, 2, 3, 5, 7, 13, 64, source.len().max(1)] {
+                    let mut decoder = StreamDecoder::new(options.clone());
+                    let mut out = Vec::new();
+                    for chunk in source.chunks(chunk_size) {
+                        decoder.push(&[], &mut out).unwrap();
+                        decoder.push(chunk, &mut out).unwrap();
+                        decoder.push(&[], &mut out).unwrap();
+                    }
+                    let changed = decoder.finish(&mut out).unwrap();
+                    assert_eq!(
+                        out,
+                        whole.as_ref(),
+                        "source {:?} chunk {chunk_size}",
+                        String::from_utf8_lossy(source)
+                    );
+                    assert_eq!(changed, whole_changed, "changed flag {source:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_error_offset_is_stream_relative() {
+        let options = DecodeOptions::new().with_strict(true);
+        let inputs: &[&[u8]] = &[
+            b"http://a.com/%ZZ",
+            b"aaa http://a.com/%ZZ bbb",
+            b"http://a.com/%41 mid http://b.com/%ZZ tail",
+            b"text https://a.com/%2G%41 more",
+            b"https://a.com/%41 https://b.com/%ZZ",
+            b"http://a.com/%",
+        ];
+        for input in inputs {
+            let mut whole_out = Vec::new();
+            let Err(Error::InvalidEscape {
+                offset: whole_offset,
+            }) = crate::decode_to_writer(input, &mut whole_out, &options)
+            else {
+                panic!("expected invalid escape in {input:?}");
+            };
+
+            for chunk_size in [1, 2, 3, 5, 7, 13, 64] {
+                let mut decoder = StreamDecoder::new(options.clone());
+                let mut out = Vec::new();
+                let mut push_error = None;
+                for chunk in input.chunks(chunk_size) {
+                    if let Err(err) = decoder.push(chunk, &mut out) {
+                        push_error = Some(err);
+                        break;
+                    }
+                }
+                let err = match push_error {
+                    Some(err) => err,
+                    None => decoder.finish(&mut out).unwrap_err(),
+                };
+                let Error::InvalidEscape { offset } = err else {
+                    panic!("expected invalid escape from stream for {input:?}");
+                };
+                assert_eq!(
+                    offset,
+                    whole_offset,
+                    "input {:?} chunk {chunk_size}",
+                    String::from_utf8_lossy(input)
+                );
+            }
+        }
     }
 
     use std::io;

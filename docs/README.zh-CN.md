@@ -90,16 +90,16 @@ features:
 <!-- prettier-ignore -->
 |用例|吞吐量|
 |---|---|
-|单线程 `decode_to_writer`（std::io::sink）|9.378 GiB/s|
-|单线程 `decode_in_place`（包含 harness 的输入克隆）|1.759 GiB/s|
-|32KB 单文件解码（dry run, read only）|3.901 GiB/s|
-|32KB 单文件解码（atomic write）|743.1 MiB/s|
-|32KB 单文件解码（in place）|1.035 GiB/s|
-|10MB 单文件解码（dry run, read only）|6.416 GiB/s|
-|10MB 单文件解码（atomic write）|1.206 GiB/s|
-|10MB 单文件解码（in place）|2.059 GiB/s|
-|32 × 32KB 文件并行解码（dry run, read only，`decode_files`）|26.61 GiB/s|
-|32 × 32KB 文件并行解码（`decode_files`）|1.04 GiB/s|
+|单线程 `decode_to_writer`（std::io::sink）|13.83 GiB/s|
+|单线程 `decode_in_place`（包含 harness 的输入克隆）|1.856 GiB/s|
+|32KB 单文件解码（dry run, read only）|5.019 GiB/s|
+|32KB 单文件解码（atomic write）|768.9 MiB/s|
+|32KB 单文件解码（in place）|1.169 GiB/s|
+|10MB 单文件解码（dry run, read only）|8.256 GiB/s|
+|10MB 单文件解码（atomic write）|1.19 GiB/s|
+|10MB 单文件解码（in place）|2.045 GiB/s|
+|32 × 32KB 文件并行解码（dry run, read only，`decode_files`）|28.61 GiB/s|
+|32 × 32KB 文件并行解码（`decode_files`）|1.021 GiB/s|
 
 ```sh
 cargo bench --bench single_thread
