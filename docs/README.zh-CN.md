@@ -49,11 +49,37 @@ urldecoder -e src/.vuepress/.cache -e src/.vuepress/.temp -e src/.vuepress/dist 
 
 前往 [docs.rs](https://docs.rs/urldecoder) 查看文档。
 
+```rust
+use std::borrow::Cow;
+use urldecoder::{DecodeOptions, SpaceMode, decode_str, decode_percent};
+
+// 无变化时直接借用输入，不分配。
+let decoded: Cow<str> = decode_str("https://a.com/%E5%A4%A9%E6%B0%94", &DecodeOptions::new()).unwrap();
+assert_eq!(decoded, "https://a.com/天气");
+
+// 保留 `%20`；也可以不扫描 URL，直接解码裸的 percent-encoded 内容。
+let options = DecodeOptions::new().with_space(SpaceMode::KeepEncoded);
+assert_eq!(decode_percent(b"a%20b%21", &options).unwrap().as_ref(), b"a%20b!");
+```
+
+入口：
+
+- `decode_str` / `decode_bytes`: 解码 buffer 中的 URL，返回 `Cow`，无变化时借用输入。
+- `decode_percent`: 不扫描 URL，解码整个输入中的 percent 转义。
+- `decode_to_writer`: 将解码结果流式写入任意 `Write`。
+- `decode_in_place`: 在 `&mut [u8]` 上零分配解码。
+- `decode_file` / `decode_files`: 解码单个文件或并行解码多个文件，可选 `WriteStrategy::Atomic`（临时文件 + 原子 rename）或 `WriteStrategy::InPlace`，以及 `dry_run`。
+- `StreamDecoder` / `decode_reader`: 跨 chunk 边界解码 `Read` 流。
+- `Observer`: 接收每个发生变化的 URL；`NoOpObserver` 会让 observer 相关代码在编译期被消除。
+
+选项：
+
+- `DecodeOptions`: `SpaceMode`、`plus_as_space`、`strict`（拒绝非法转义）以及 `UrlRule`（自定义 URL 前缀与字符集）。
+- `FileOptions`: `decode`、`dry_run`、`strategy`。
+
 features:
 
-- `bin`: 用于编译 cli 程序，启用 rayon 并行解码 + glob 文件匹配。
-- `verbose-log`: 启用解码过程中的提示信息输出，buffer 拷贝次数会增多。
-- `safe` (default): 原子化写入文件内容，保证文件完整性；对纯内存的解码无影响。
+- `bin`: 用于编译 cli 程序，启用 clap + glob 依赖。
 
 ## benchmark
 
@@ -62,25 +88,27 @@ features:
 字符串/文本内容：90% 的 ASCII 普通文本 + 10% 的 URL 字符串
 
 <!-- prettier-ignore -->
-|用例|unsafe|safe|
-|---|---|---|
-|单线程（std::io::sink）|8.777 GiB/s|-|
-|单线程（In place）|7.078 GiB/s|-|
-|32KB 单文件解码（dry run, read only）|3.380 GiB/s|-|
-|32KB 单文件解码（RW, tmpfs）|2.149 GiB/s|1.158 GiB/s|
-|10MB 单文件解码（dry run, read only）|6.341 GiB/s|-|
-|10MB 单文件解码（RW, tmpfs）|5.208 GiB/s|2.048 GiB/s|
-|32KB 文件并行解码（dry run, read only）|22.47 GiB/s|-|
-|32KB 文件并行解码（RW, tmpfs）|26.18 GiB/s|25.69 GiB/s|
+|用例|吞吐量|
+|---|---|
+|单线程 `decode_to_writer`（std::io::sink）|9.378 GiB/s|
+|单线程 `decode_in_place`（包含 harness 的输入克隆）|1.759 GiB/s|
+|32KB 单文件解码（dry run, read only）|3.901 GiB/s|
+|32KB 单文件解码（atomic write）|743.1 MiB/s|
+|32KB 单文件解码（in place）|1.035 GiB/s|
+|10MB 单文件解码（dry run, read only）|6.416 GiB/s|
+|10MB 单文件解码（atomic write）|1.206 GiB/s|
+|10MB 单文件解码（in place）|2.059 GiB/s|
+|32 × 32KB 文件并行解码（dry run, read only，`decode_files`）|26.61 GiB/s|
+|32 × 32KB 文件并行解码（`decode_files`）|1.04 GiB/s|
 
 ```sh
-cargo bench --bench single_thread --no-default-features
-cargo bench --bench single_file --no-default-features
-cargo bench --bench multi_files --no-default-features -F bin
+cargo bench --bench single_thread
+cargo bench --bench single_file
+cargo bench --bench multi_files
 ```
 
 ## fuzz
 
 ```sh
-cargo fuzz run fuzz_target_unsafe --no-default-features -- -max_len=131072 -jobs=32
+cargo fuzz run fuzz_target_unsafe -- -max_len=131072 -jobs=32
 ```

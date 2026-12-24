@@ -1,97 +1,50 @@
+mod common;
+
 use std::{hint::black_box, io};
 
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-#[cfg(feature = "verbose-log")]
-use urldecoder::log::{DecodeLogger, NoOpLogger, VerboseLogger};
-use urldecoder::{decode_in_place, decode_slice_to_writer};
+use tourbillon::{RegistryBuilder, Throughput};
+use urldecoder::{DecodeOptions, SpaceMode, decode_in_place, decode_to_writer};
 
-const STREAM_SIZE: u64 = 128 * 1024 * 1024;
+use crate::common::generate_data;
 
-fn generate_mixed_data() -> Vec<u8> {
-    let url = "https://2.com/1?q=%E5%A4%A9%E6%B0%94";
-    let url_len = url.len();
+const STREAM_SIZE: usize = 128 * 1024 * 1024;
 
-    // Total = URL / 0.1
-    let total_len = url_len * 10;
-    let text_len = total_len - url_len;
-
-    let mut pattern = String::with_capacity(total_len);
-    let raw_text = "This is a standard chunk of text used to simulate the payload which acts as the ninety percent of the content stream. It contains spaces and normal sentences. ";
-
-    while pattern.len() < text_len {
-        let needed = text_len - pattern.len();
-        if needed >= raw_text.len() {
-            pattern.push_str(raw_text);
-        } else {
-            pattern.push_str(&raw_text[..needed]);
-        }
-    }
-    pattern.push_str(url);
-    pattern.into_bytes()
+fn bench_options() -> DecodeOptions {
+    DecodeOptions::new().with_space(SpaceMode::KeepEncoded)
 }
 
-fn generate_full_data() -> Vec<u8> {
-    let pattern_data = generate_mixed_data();
-
-    let mut full_data = Vec::with_capacity(STREAM_SIZE as usize);
-    while full_data.len() < STREAM_SIZE as usize {
-        let remain = (STREAM_SIZE as usize) - full_data.len();
-        let to_copy = remain.min(pattern_data.len());
-        full_data.extend_from_slice(&pattern_data[..to_copy]);
-    }
-    full_data
-}
-
-fn bench_decode(c: &mut Criterion) {
-    let full_data = generate_full_data();
-    let mut group = c.benchmark_group("decode_slice");
-    group.throughput(Throughput::Bytes(STREAM_SIZE));
-
-    // 9.4580 GiB/s
-    group.bench_function("slice_to_sink", |b| {
-        b.iter(|| {
-            let mut sink = io::sink();
-
-            #[cfg(feature = "verbose-log")]
-            {
-                let mut logger = NoOpLogger;
-                decode_slice_to_writer(
-                    black_box(&full_data),
-                    black_box(&mut sink),
-                    black_box(true),
-                    #[cfg(feature = "verbose-log")]
-                    black_box(&mut logger),
-                )
-                .unwrap()
-            }
-            #[cfg(not(feature = "verbose-log"))]
-            {
-                decode_slice_to_writer(black_box(&full_data), black_box(&mut sink), black_box(true))
-                    .unwrap()
-            }
-        })
-    });
-    // 7.8869 GiB/s
-    group.bench_function("decode_in_place", |b| {
-        b.iter_batched_ref(
-            || full_data.clone(),
-            |full_data| {
-                #[cfg(feature = "verbose-log")]
-                {
-                    let mut logger = VerboseLogger::new();
-                    decode_in_place(black_box(full_data), black_box(true), &mut logger)
-                }
-                #[cfg(not(feature = "verbose-log"))]
-                {
-                    decode_in_place(black_box(full_data), black_box(true))
-                }
-            },
-            BatchSize::SmallInput,
+fn main() {
+    let builder = RegistryBuilder::new()
+        .bench(
+            tourbillon::bench_with_setup(
+                "decode_slice/slice_to_sink",
+                || generate_data(STREAM_SIZE),
+                |data: &Vec<u8>| {
+                    let options = bench_options();
+                    let mut sink = io::sink();
+                    let changed = decode_to_writer(
+                        black_box(data),
+                        black_box(&mut sink),
+                        black_box(&options),
+                    )
+                    .unwrap();
+                    black_box(changed);
+                },
+            )
+            .throughput(Throughput::Bytes(STREAM_SIZE as u64)),
         )
-    });
-
-    group.finish();
+        .bench(
+            tourbillon::bench_with_setup_mut(
+                "decode_slice/in_place",
+                || generate_data(STREAM_SIZE),
+                |mut data: Vec<u8>| {
+                    let options = bench_options();
+                    let outcome =
+                        decode_in_place(black_box(&mut data), black_box(&options)).unwrap();
+                    black_box(outcome);
+                },
+            )
+            .throughput(Throughput::Bytes(STREAM_SIZE as u64)),
+        );
+    tourbillon::main_with(builder);
 }
-
-criterion_group!(benches, bench_decode);
-criterion_main!(benches);

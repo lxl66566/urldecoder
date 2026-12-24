@@ -49,11 +49,37 @@ urldecoder -e src/.vuepress/.cache -e src/.vuepress/.temp -e src/.vuepress/dist 
 
 See the documentation at [docs.rs](https://docs.rs/urldecoder).
 
+```rust
+use std::borrow::Cow;
+use urldecoder::{DecodeOptions, SpaceMode, decode_str, decode_percent};
+
+// Unchanged input stays borrowed, no allocation.
+let decoded: Cow<str> = decode_str("https://a.com/%E5%A4%A9%E6%B0%94", &DecodeOptions::new()).unwrap();
+assert_eq!(decoded, "https://a.com/天气");
+
+// Keep `%20` encoded; decode a bare percent-encoded value without URL scanning.
+let options = DecodeOptions::new().with_space(SpaceMode::KeepEncoded);
+assert_eq!(decode_percent(b"a%20b%21", &options).unwrap().as_ref(), b"a%20b!");
+```
+
+Entry points:
+
+- `decode_str` / `decode_bytes`: decode URLs in a buffer; returns `Cow`, borrows when unchanged.
+- `decode_percent`: decode percent escapes in the whole input without URL scanning.
+- `decode_to_writer`: stream decoded output into any `Write`.
+- `decode_in_place`: zero-allocation decoding on `&mut [u8]`.
+- `decode_file` / `decode_files`: decode one file or many in parallel, with `WriteStrategy::Atomic` (temp file + rename) or `WriteStrategy::InPlace`, and optional `dry_run`.
+- `StreamDecoder` / `decode_reader`: decode `Read` streams across chunk boundaries.
+- `Observer`: receives every changed URL; `NoOpObserver` compiles the observer hooks away.
+
+Options:
+
+- `DecodeOptions`: `SpaceMode`, `plus_as_space`, `strict` (reject malformed escapes), and `UrlRule` (custom URL prefixes and character sets).
+- `FileOptions`: `decode`, `dry_run`, `strategy`.
+
 Features:
 
-- `bin`: Used for compiling the CLI; enables Rayon parallel decoding + glob file matching.
-- `verbose-log`: Enables verbose logging during decoding; may increase buffer copy operations.
-- `safe` (default): Atomic write file contents to ensure integrity. Has no effect on in-memory decoding.
+- `bin`: Used for compiling the CLI; enables clap + glob dependencies.
 
 ## Benchmark
 
@@ -62,25 +88,27 @@ Test environment: Ryzen 7950x, NixOS
 String/text content: 90% ordinary ASCII text + 10% URL-encoded strings.
 
 <!-- prettier-ignore -->
-| Use Case                                      | unsafe   | safe     |
-|-----------------------------------------------|----------|----------|
-| Single-threaded (std::io::sink)                | 8.777 GiB/s | -        |
-| Single-threaded (In place)                     | 7.078 GiB/s | -        |
-| Single-file 32KB decode (dry run, read only)   | 3.380 GiB/s | -        |
-| Single-file 32KB decode (RW, tmpfs)            | 2.149 GiB/s | 1.158 GiB/s |
-| Single-file 10MB decode (dry run, read only)   | 6.341 GiB/s | -        |
-| Single-file 10MB decode (RW, tmpfs)            | 5.208 GiB/s | 2.048 GiB/s |
-| Parallel 32KB files decode (dry run, read only)| 22.47 GiB/s | -        |
-| Parallel 32KB files decode (RW, tmpfs)         | 26.18 GiB/s | 25.69 GiB/s |
+| Use Case                                                    | throughput          |
+|-------------------------------------------------------------|---------------------|
+| Single-threaded `decode_to_writer` into `io::sink`          | 9.378 GiB/s         |
+| Single-threaded `decode_in_place` (includes harness clone)  | 1.759 GiB/s         |
+| Single-file 32 KB dry run (read only)                       | 3.901 GiB/s         |
+| Single-file 32 KB decode, atomic write                      | 743.1 MiB/s         |
+| Single-file 32 KB decode, in place                          | 1.035 GiB/s         |
+| Single-file 10 MB dry run (read only)                       | 6.416 GiB/s         |
+| Single-file 10 MB decode, atomic write                      | 1.206 GiB/s         |
+| Single-file 10 MB decode, in place                          | 2.059 GiB/s         |
+| 32 × 32 KB files parallel dry run (`decode_files`)          | 26.61 GiB/s         |
+| 32 × 32 KB files parallel decode (`decode_files`)           | 1.04 GiB/s          |
 
 ```sh
-cargo bench --bench single_thread --no-default-features
-cargo bench --bench single_file --no-default-features
-cargo bench --bench multi_files --no-default-features -F bin
+cargo bench --bench single_thread
+cargo bench --bench single_file
+cargo bench --bench multi_files
 ```
 
 ## Fuzz
 
 ```sh
-cargo fuzz run fuzz_target_unsafe --no-default-features -- -max_len=131072 -jobs=32
+cargo fuzz run fuzz_target_unsafe -- -max_len=131072 -jobs=32
 ```

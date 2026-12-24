@@ -18,16 +18,22 @@ impl DecodeLogger for NoOpLogger {
     fn new() -> Self {
         Self
     }
+
     #[inline(always)]
     fn log_orig(&mut self, _: u8) {}
+
     #[inline(always)]
     fn log_orig_slice(&mut self, _: &[u8]) {}
+
     #[inline(always)]
     fn log_res(&mut self, _: u8) {}
+
     #[inline(always)]
     fn log_res_slice(&mut self, _: &[u8]) {}
+
     #[inline(always)]
     fn print_if_changed(&mut self, _: bool) {}
+
     #[inline(always)]
     fn clear(&mut self) {}
 }

@@ -4,7 +4,7 @@ use std::{borrow::Cow, sync::LazyLock};
 use libfuzzer_sys::fuzz_target;
 use memchr::memmem::Finder;
 use regex::Regex;
-use urldecoder::{decode_in_place, decode_str};
+use urldecoder::{DecodeOptions, SpaceMode, decode_in_place, decode_str};
 use urlencoding::decode;
 
 static REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -31,7 +31,6 @@ pub fn decode_url_strict(code: &str, escape_space: bool) -> Result<(Cow<'_, str>
             return Cow::Owned(url.to_owned());
         }
 
-        // 核心改动：不再 unwrap_or，而是处理 Result
         match decode(url) {
             Ok(decoded_cow) => {
                 let result = if escape_space {
@@ -59,12 +58,20 @@ pub fn decode_url_strict(code: &str, escape_space: bool) -> Result<(Cow<'_, str>
     }
 }
 
+fn options(escape_space: bool) -> DecodeOptions {
+    let options = DecodeOptions::new();
+    if escape_space {
+        options.with_space(SpaceMode::KeepEncoded)
+    } else {
+        options
+    }
+}
+
 fn test_basic(input_str: &str, ref_res: Result<&(Cow<str>, bool), &()>, escape_space: bool) {
-    let my_res = decode_str(input_str, escape_space);
+    let my_res = decode_str(input_str, &options(escape_space));
 
     match (ref_res, my_res.as_ref()) {
-        // Case 1: 参考实现认为这是错误的编码，但你的实现成功解码了。
-        // 根据要求：如果 decode(url) 返回 err，decode_str 也需要返回 err。
+        // Reference rejects the encoding while this implementation decoded it.
         (Err(_), Ok(res)) => {
             panic!(
                 "\n[Safety Violation]\nInput: {:?}\nRef Impl: Error (Invalid encoding)\nMy Impl: Ok({:?})\nExpectation: My Impl should also return Err.",
@@ -72,7 +79,7 @@ fn test_basic(input_str: &str, ref_res: Result<&(Cow<str>, bool), &()>, escape_s
             );
         }
 
-        // Case 2: 参考实现成功，但你的实现报错了。
+        // Reference decoded successfully while this implementation errored.
         (Ok(ref_val), Err(e)) => {
             panic!(
                 "\n[False Negative]\nInput: {:?}\nRef Impl: Ok({:?})\nMy Impl: Error({:?})\n",
@@ -80,13 +87,12 @@ fn test_basic(input_str: &str, ref_res: Result<&(Cow<str>, bool), &()>, escape_s
             );
         }
 
-        // Case 3: 两者都报错，符合预期。
         (Err(_), Err(_)) => {}
 
-        // Case 4: 两者都成功，对比结果。
-        (Ok((ref_out, ref_changed)), Ok((my_out, my_changed))) => {
+        (Ok((ref_out, ref_changed)), Ok(my_out)) => {
+            let my_changed = matches!(my_out, Cow::Owned(_));
             assert_eq!(
-                my_out,
+                my_out.as_ref(),
                 ref_out.as_ref(),
                 "\n[Output Mismatch escape_space={}]\nInput: {:?}\nMy Output: {:?}\nRef Output: {:?}",
                 escape_space,
@@ -95,7 +101,7 @@ fn test_basic(input_str: &str, ref_res: Result<&(Cow<str>, bool), &()>, escape_s
                 ref_out
             );
             assert_eq!(
-                my_changed, ref_changed,
+                my_changed, *ref_changed,
                 "\n[Changed Flag Mismatch escape_space={}]\nInput: {:?}",
                 escape_space, input_str
             );
@@ -104,8 +110,8 @@ fn test_basic(input_str: &str, ref_res: Result<&(Cow<str>, bool), &()>, escape_s
 }
 
 fn test_in_place(mut input: Vec<u8>, ref_res: (Cow<str>, bool), escape_space: bool) {
-    let res = decode_in_place(&mut input, escape_space);
-    let (my_res, my_changed) = (&input[0..res], res < input.len());
+    let outcome = decode_in_place(&mut input, &options(escape_space)).unwrap();
+    let (my_res, my_changed) = (&input[..outcome.len], outcome.changed);
 
     assert_eq!(
         my_res,
@@ -123,9 +129,6 @@ fn test_in_place(mut input: Vec<u8>, ref_res: (Cow<str>, bool), escape_space: bo
     );
 }
 
-// =================================================================
-// 2. Fuzz Target
-// =================================================================
 fuzz_target!(|data: &[u8]| {
     if let Ok(input_str) = std::str::from_utf8(data) {
         let expected = decode_url_strict(input_str, false);

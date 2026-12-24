@@ -11,9 +11,6 @@ pub enum Error {
     #[snafu(display("Failed to read input data: {}", source))]
     ReadInput { source: io::Error },
 
-    #[snafu(display("Failed to decode: {}", source))]
-    Decode { source: io::Error },
-
     #[snafu(display("Failed to write output data: {}", source))]
     WriteOutput { source: io::Error },
 
@@ -31,6 +28,9 @@ pub enum Error {
 
     #[snafu(display("Invalid UTF-8 sequence: {}", source))]
     InvalidUtf8 { source: simdutf8::basic::Utf8Error },
+
+    #[snafu(display("Invalid percent escape at byte offset {offset}"))]
+    InvalidEscape { offset: usize },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

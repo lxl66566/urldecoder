@@ -7,44 +7,13 @@ categories    = ["command-line-utilities", "development-tools"]
 description   = "High performance URL batch decoder"
 documentation = "https://github.com/lxl66566/urldecoder"
 edition       = "2024"
-homepage      = "https://github.com/lxl66566/urldecoder"
-keywords      = ["url", "decode"]
+keywords      = ["decode", "url"]
 license       = "MIT"
 name          = "urldecoder"
 readme        = "README.md"
 repository    = "https://github.com/lxl66566/urldecoder"
 rust-version  = "1.85.1"
-version       = "2.0.1"
-
-[dependencies]
-clap     = { version = "4.6", features = ["derive"], optional = true }
-glob     = { version = "0.3", optional = true }
-memchr   = "2.8"
-memmap2  = "0.9"
-rayon    = { version = "1", optional = true }
-simdutf8 = "0.1.5"
-snafu    = "0.9"
-tempfile = "3.27"
-
-[dev-dependencies]
-criterion = "0.8"
-
-[features]
-# compile binary, allows to decode folder
-bin = ["rayon", "glob", "clap"]
-# verbose log (output diff)
-verbose-log = []
-# write via temp file + atomic rename instead of in-place mmap mutation
-safe = []
-# default features
-default = ["safe"]
-
-[profile.release]
-codegen-units = 1
-lto           = true
-opt-level     = 3
-panic         = "abort"
-strip         = true
+version       = "3.0.0"
 
 [lib]
 name = "urldecoder"
@@ -64,6 +33,50 @@ harness = false
 name    = "single_file"
 
 [[bench]]
-harness           = false
-name              = "multi_files"
-required-features = ["bin"]
+harness = false
+name    = "multi_files"
+
+[dependencies]
+clap     = { version = "4.6", features = ["derive"], optional = true }
+glob     = { version = "0.3", optional = true }
+memchr   = "2.8"
+memmap2  = "0.9"
+rayon    = "1"
+simdutf8 = "0.1.5"
+snafu    = "0.9"
+tempfile = "3.27"
+
+[dev-dependencies]
+tourbillon = "0.5"
+
+[dev-dependencies.cargo-husky]
+version          = "1.5"
+default-features = false
+features         = ["precommit-hook", "run-cargo-fmt"]
+
+[features]
+# default features
+default = []
+# compile binary, allows to decode folder
+bin     = ["dep:clap", "dep:glob"]
+
+[lints.clippy]
+all                     = { level = "warn", priority = -1 }
+cargo                   = { level = "warn", priority = -1 }
+doc_markdown            = "allow"
+missing_errors_doc      = "allow"
+missing_panics_doc      = "allow"
+multiple_crate_versions = "allow"
+pedantic                = { level = "warn", priority = -1 }
+wildcard_imports        = "allow"
+
+[lints.rust]
+unsafe_code           = "allow"
+unused_qualifications = "warn"
+
+[profile.release]
+opt-level     = 3
+strip         = true
+lto           = true
+panic         = "abort"
+codegen-units = 1

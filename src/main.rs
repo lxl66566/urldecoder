@@ -1,13 +1,17 @@
 #![cfg(feature = "bin")]
-use std::path::{Path, PathBuf};
-#[cfg(feature = "verbose-log")]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use clap::{ArgAction, Parser};
 use glob::glob;
 use rayon::prelude::*;
 use snafu::ResultExt;
-use urldecoder::decode_file;
+use urldecoder::{
+    DecodeOptions, FileOptions, Observer, SpaceMode, decode_file, decode_file_with_observer,
+};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None, after_help = r#"Examples:
@@ -56,32 +60,65 @@ fn in_exclude(exclude: &[PathBuf], path: &Path) -> bool {
     })
 }
 
+const DIFF_ORIG_LIMIT: usize = 768;
+const DIFF_RES_LIMIT: usize = 256;
+const ELLIPSIS: &[u8] = b"...";
+
+struct DiffObserver;
+
+impl Observer for DiffObserver {
+    fn on_change(&mut self, original: &[u8], decoded: &[u8]) {
+        let stdout = io::stdout();
+        let mut out = io::BufWriter::new(stdout.lock());
+        let _ = write_diff(&mut out, original, decoded);
+        let _ = out.flush();
+    }
+}
+
+fn write_diff<W: io::Write>(out: &mut W, original: &[u8], decoded: &[u8]) -> io::Result<()> {
+    out.write_all(b"\x1b[31m- ")?;
+    write_truncated(out, original, DIFF_ORIG_LIMIT)?;
+    out.write_all(b"\x1b[0m\n\x1b[32m+ ")?;
+    write_truncated(out, decoded, DIFF_RES_LIMIT)?;
+    out.write_all(b"\x1b[0m\n")
+}
+
+fn write_truncated<W: io::Write>(out: &mut W, bytes: &[u8], limit: usize) -> io::Result<()> {
+    if bytes.len() > limit {
+        out.write_all(&bytes[..limit])?;
+        out.write_all(ELLIPSIS)
+    } else {
+        out.write_all(bytes)
+    }
+}
+
 fn main() -> Result<(), snafu::Whatever> {
     let mut cli = Cli::parse();
 
     cli.exclude.push("node_modules".into());
 
-    process_directory(
-        cli.files,
-        &cli.exclude,
-        cli.escape_space,
-        cli.dry_run,
-        #[cfg(feature = "verbose-log")]
-        !cli.no_output,
-    )?;
+    let decode = DecodeOptions::new().with_space(if cli.escape_space {
+        SpaceMode::KeepEncoded
+    } else {
+        SpaceMode::Decode
+    });
+    let options = FileOptions::new()
+        .with_decode(decode)
+        .with_dry_run(cli.dry_run);
+
+    process_directory(&cli.files, &cli.exclude, &options, cli.no_output)?;
 
     Ok(())
 }
 
 fn process_directory(
-    files: Vec<String>,
+    files: &[String],
     exclude: &[PathBuf],
-    escape_space: bool,
-    dry_run: bool,
-    #[cfg(feature = "verbose-log")] verbose: bool,
+    options: &FileOptions,
+    quiet: bool,
 ) -> Result<(), snafu::Whatever> {
     let mut paths = Vec::new();
-    for pattern in &files {
+    for pattern in files {
         for path in
             (glob(pattern).with_whatever_context(|e| format!("Glob pattern error: {e}"))?).flatten()
         {
@@ -98,39 +135,36 @@ fn process_directory(
         println!("No files found.");
         return Ok(());
     }
-    #[cfg(feature = "verbose-log")]
-    {
-        let processed_count = AtomicUsize::new(0);
-        let changed_count = AtomicUsize::new(0);
 
-        paths.par_iter().for_each(|path| {
-            if let Err(e) = decode_file(
-                path,
-                escape_space,
-                dry_run,
-                verbose,
-                &processed_count,
-                &changed_count,
-            ) {
-                eprintln!("ERROR processing {}: {}", path.display(), e);
-            }
-        });
+    let processed_count = AtomicUsize::new(0);
+    let changed_count = AtomicUsize::new(0);
 
-        println!(
-            "Processed {} files, {} files changed.",
-            processed_count.load(Ordering::Relaxed),
-            changed_count.load(Ordering::Relaxed)
-        );
-    }
+    paths.par_iter().for_each(|path| {
+        let result = if quiet {
+            decode_file(path, options)
+        } else {
+            let mut observer = DiffObserver;
+            decode_file_with_observer(path, options, &mut observer)
+        };
+        match result {
+            Ok(outcome) => {
+                processed_count.fetch_add(1, Ordering::Relaxed);
+                if outcome.changed {
+                    changed_count.fetch_add(1, Ordering::Relaxed);
+                    if !quiet {
+                        println!("Processed File: {}", path.display());
+                    }
+                }
+            },
+            Err(e) => eprintln!("ERROR processing {}: {}", path.display(), e),
+        }
+    });
 
-    #[cfg(not(feature = "verbose-log"))]
-    {
-        paths.par_iter().for_each(|path| {
-            if let Err(e) = decode_file(path, escape_space, dry_run) {
-                eprintln!("ERROR processing {}: {}", path.display(), e);
-            }
-        });
-    }
+    println!(
+        "Processed {} files, {} files changed.",
+        processed_count.load(Ordering::Relaxed),
+        changed_count.load(Ordering::Relaxed)
+    );
 
     Ok(())
 }
@@ -148,27 +182,21 @@ mod tests {
     fn test_in_exclude() {
         let pattern = PathBuf::from("path/to/file.txt");
 
-        // Case 1: Empty exclude should always return false
         let exclude: Vec<PathBuf> = Vec::new();
         assert!(!in_exclude(&exclude, &pattern));
 
-        // Case 2: Single path in exclude that matches the pattern
         let exclude: Vec<PathBuf> = vec![PathBuf::from("path/to")];
         assert!(in_exclude(&exclude, &pattern));
 
-        // Case 3: Single path in exclude that doesn't match the pattern
         let exclude: Vec<PathBuf> = vec![PathBuf::from("other/path")];
         assert!(!in_exclude(&exclude, &pattern));
 
-        // Case 4: Multiple paths in exclude, one of them matches the pattern
         let exclude: Vec<PathBuf> = vec![PathBuf::from("path/to"), PathBuf::from("some/other")];
         assert!(in_exclude(&exclude, &pattern));
 
-        // Case 5: Multiple paths in exclude, none of them matches the pattern
         let exclude: Vec<PathBuf> = vec![PathBuf::from("/other/path"), PathBuf::from("some/other")];
         assert!(!in_exclude(&exclude, &pattern));
 
-        // Case 6: Do not except files that only match prefix
         let exclude: Vec<PathBuf> = vec![PathBuf::from("fi")];
         let pattern = PathBuf::from("file.txt");
         assert!(!in_exclude(&exclude, &pattern));
@@ -189,37 +217,16 @@ mod tests {
         fs::write(&t3, test_str).unwrap();
 
         process_directory(
-            vec![test_path.join("**/*").to_string_lossy().to_string()],
+            &[test_path.join("**/*").to_string_lossy().to_string()],
             &[test_path.join("exclude.txt")],
-            false,
-            false,
-            #[cfg(feature = "verbose-log")]
-            false,
+            &FileOptions::new(),
+            true,
         )
         .unwrap();
 
-        assert_eq!(
-            fs::read_to_string(t1).unwrap(),
-            decode_str(
-                test_str,
-                false,
-                #[cfg(feature = "verbose-log")]
-                false
-            )
-            .unwrap()
-            .0
-        );
-        assert_eq!(
-            fs::read_to_string(t2).unwrap(),
-            decode_str(
-                test_str,
-                false,
-                #[cfg(feature = "verbose-log")]
-                false
-            )
-            .unwrap()
-            .0
-        );
+        let expected = decode_str(test_str, &DecodeOptions::new()).unwrap();
+        assert_eq!(fs::read_to_string(t1).unwrap(), expected);
+        assert_eq!(fs::read_to_string(t2).unwrap(), expected);
         assert_eq!(fs::read_to_string(t3).unwrap(), test_str);
     }
 
@@ -231,26 +238,9 @@ mod tests {
         fs::write(&t1, test_str).unwrap();
 
         let pattern = t1.to_string_lossy().to_string();
-        process_directory(
-            vec![pattern.clone(), pattern],
-            &[],
-            false,
-            false,
-            #[cfg(feature = "verbose-log")]
-            false,
-        )
-        .unwrap();
+        process_directory(&[pattern.clone(), pattern], &[], &FileOptions::new(), true).unwrap();
 
-        assert_eq!(
-            fs::read_to_string(&t1).unwrap(),
-            decode_str(
-                test_str,
-                false,
-                #[cfg(feature = "verbose-log")]
-                false
-            )
-            .unwrap()
-            .0
-        );
+        let expected = decode_str(test_str, &DecodeOptions::new()).unwrap();
+        assert_eq!(fs::read_to_string(&t1).unwrap(), expected);
     }
 }
