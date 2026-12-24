@@ -13,7 +13,7 @@ Findings, rejected attempts, and audit notes from rounds 1 and 2.
 - `read_byte` plus raw `ptr::copy` in the in-place engine reduced instructions slightly but showed no reliable wall-time gain in an isolated fresh-buffer harness.
 - Rejected: duplicating the URL decode loop inside `StreamDecoder`. It would duplicate the decode semantics owned by `lib.rs`.
 - Rejected: replacing the public `CharSet` bitmap storage with a global 256-byte lookup table. The bitmap keeps options compact and preserves the public API. Default character sets use internal compile-time lookup tables on the fast path, and custom sets use the bitmap path.
-- Default http/https scheme discovery finds the colon with `memchr(':')` and verifies the preceding scheme bytes. This improves URL-sparse text. Colon-dense text may pay verification cost for candidate colons, and no committed benchmark covers that distribution.
+- Default http/https scheme discovery finds the colon with `memchr(':')` and verifies the preceding scheme bytes. It suits URL-sparse text: `decode_slice/slice_to_sink` reaches 15.06 GiB/s. On 1 MiB of colon-dense text (15.3% colons, false `http:`/`https:` prefixes, 10% URLs) `colon_dense/slice_to_sink/http_default` reaches 1.57 GiB/s (622 µs), about 9.6x slower. The equivalent custom-prefix rule (`colon_dense/slice_to_sink/custom_prefixes`) takes 160.5 ms (6.23 MiB/s) on the same input because the custom scanner reruns every prefix's finder over the remaining tail per URL match, so a configured prefix that never occurs is rescanned from every match onward.
 - Streaming has no committed benchmark target. Measurements for `StreamDecoder` and `decode_reader` are ad-hoc only.
 
 ## File I/O experiments (all rejected)
@@ -33,14 +33,20 @@ Findings, rejected attempts, and audit notes from rounds 1 and 2.
 
 ## Benchmark caveats
 
-- The in-place 128 MB benchmark is dominated by the harness input clone, estimated at 75-80% of measured time. `bench_with_setup_mut` clones the input on every timed iteration.
+- The in-place 128 MB benchmark is dominated by the harness input clone, estimated at 75-85% of measured time. `bench_with_setup_mut` clones the input on every timed iteration.
 - The `multi_files` real-run benchmark recreates its input files inside the timed body.
-- The default http/https matcher scans for `:` and verifies the preceding scheme bytes; existing benches only cover URL-sparse text.
+- The default http/https matcher scans for `:` and verifies the preceding scheme bytes; the `decode_slice` benches use URL-sparse text and `colon_dense/*` covers dense colon candidates with false scheme prefixes at 1 MiB.
+
+## Clone timing in tourbillon
+
+- `bench_with_setup_mut` clones the shared input inside the timed body (`SharedInput::get` calls `clone`). The attached clone probe measures one clone and drop per call; `attach_clone_share` records `clone_share = clone cost / estimate mean` and the table prints `clone N%`, but the estimate intentionally stays work+clone because subtracting clone time is not additive with cache interference.
+- `decode_slice/clone_vs_decode` is an `ab_pair_mut` pair where both arms clone the same 128 MiB input per execution: `clone_only` (candidate, empty body) against `decode_in_place` (baseline). Interleaved pairing gives a drift-free diff, so the gap between the arms is the decode work with clone cancelled. Candidate is the clone-only arm so the expected verdict is `improved` and the bench exits 0. `.layout_copies(0)` keeps runtime short.
+- Measured: `clone_only` 53.88 ms, `decode_in_place` 66.3 ms on the pair arms, pair delta `-18.64% [±0.184%]` improved; decode work is about 12 ms for 128 MiB (~10 GiB/s), matching the solo bench's `clone 81%` note.
 
 ## File I/O trade-offs
 
 - `open_input` opens each input once and derives metadata from the handle. A non-regular path with zero reported length, such as a FIFO with no writer, can block in `open`; the previous metadata-first path returned unchanged immediately. The CLI filters inputs with `Path::is_file`, so this affects direct library calls on such paths.
-- `WriteStrategy::Atomic` renames a temporary file over the target path, so a symlink input path is replaced by a regular file.
+- `WriteStrategy::Atomic` resolves symlink chains (bounded by 40 hops) and renames over the final target, preserving links and target permissions; non-symlink paths pay one `symlink_metadata` check per atomic write, which stays within run-to-run noise on small files.
 - `read_small_file` uninitialized-spare reads are blocked on stable `BorrowedBuf` (MSRV 1.85.1).
 - Large atomic output write (~3 ms per 10 MB on tmpfs) appears to sit at the kernel page-allocation and copy floor.
 
@@ -55,16 +61,18 @@ Findings, rejected attempts, and audit notes from rounds 1 and 2.
 - `StreamDecoder` and `decode_reader` are re-exported at the crate root, matching the other entry points in the README.
 - `CharSet::insert` is now `const fn`, matching the const constructors and `union`.
 - Fuzz harness now checks `plus_as_space`, strict-versus-lenient agreement, custom prefix and charset rules, and chunked `StreamDecoder` agreement with whole-buffer decoding.
+- CLI `process_directory` counts per-file failures, keeps processing remaining files, reports the failure count in the summary, and returns an error so the process exits non-zero when any file fails.
 
 ## Fuzz findings
 
 - Fuzz reference regex required at least two URL body bytes after `://`; the library also matches single-byte bodies such as `http://+`, which surfaced under `plus_as_space`. The reference pattern now uses `*` for the body class.
 - Fuzz found a `CowWriter` correctness bug: decoding `http/https://p6//%25` (or `%25` alone) produces a strict prefix of the input, and positional prefix matching returned `Cow::Borrowed` instead of `Owned`. `finish` now checks that the whole input was matched.
 - Fuzz exposed quadratic custom-prefix scanning: a configured prefix that never occurs was rescanned over the entire remaining input for every URL match, making a 16 MB input appear to hang. Custom prefixes now share one first-byte search (`memchr`/`memchr2`/`memchr3`, or a `CharSet` scan for many first bytes) and validate prefixes at each candidate.
+- After these fixes an 8-worker, 61-second fuzz run completed about 1.07 million executions with no crashes or artifacts. The 1 MiB `colon_dense` custom-prefix bench dropped from 160.5 ms before the shared first-byte scan to 955.8 µs after it.
+- A 1-hour fuzz run in six 10-minute waves (8 workers per wave, 48 jobs total) completed about 59.8 million executions with no crashes, leaks, timeouts or artifacts.
 
 ## Open follow-ups
 
 - `decode_files` atomic concurrency for many small files sharing one directory could be capped adaptively, but size-aware scheduling is needed to avoid mixed-size load imbalance.
 - `DECODED_BUF_SIZE` and the 128 KiB `HEX_PAIR_MAP` cache behavior should be revisited on diverse real-world corpora.
-- Default http/https scanner still dominates `slice_to_sink` samples; colon-dense benchmark coverage is tracked separately.
-- `process_directory` prints per-file decode errors to stderr and still returns `Ok(())`; decide whether any failure should change the exit status.
+- Default http/https scanner still dominates `slice_to_sink` samples and is about 9.6x slower on colon-dense text than on URL-sparse text (619 µs / 1.58 GiB/s on `colon_dense/slice_to_sink/http_default` against 8.36 ms / 14.95 GiB/s on the sparse 128 MiB bench); the `colon_dense/*` benches now cover that distribution.
