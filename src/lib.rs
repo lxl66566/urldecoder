@@ -35,7 +35,7 @@ pub mod stream;
 use std::{
     borrow::Cow,
     fs::{self, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -203,7 +203,7 @@ fn decode_url_to_writer<
         let byte = url[i];
         if byte == b'%' {
             if i + 2 < len {
-                if let Some(decoded) = decode_hex_pair(url[i + 1], url[i + 2]) {
+                if let Some(mut decoded) = decode_hex_pair(url[i + 1], url[i + 2]) {
                     if KEEP_SPACE && decoded == b' ' {
                         i += 3;
                         continue;
@@ -216,13 +216,26 @@ fn decode_url_to_writer<
                         }
                         emit::<W, O>(writer, &mut capture, &url[literal_start..i])?;
                     }
-                    decoded_buf[decoded_len] = decoded;
-                    decoded_len += 1;
-                    if decoded_len == DECODED_BUF_SIZE {
-                        emit::<W, O>(writer, &mut capture, &decoded_buf)?;
-                        decoded_len = 0;
+                    // Consecutive escapes share one literal boundary.
+                    loop {
+                        if decoded_len == DECODED_BUF_SIZE {
+                            emit::<W, O>(writer, &mut capture, &decoded_buf)?;
+                            decoded_len = 0;
+                        }
+                        decoded_buf[decoded_len] = decoded;
+                        decoded_len += 1;
+                        i += 3;
+                        if i + 2 >= len || url[i] != b'%' {
+                            break;
+                        }
+                        let Some(next) = decode_hex_pair(url[i + 1], url[i + 2]) else {
+                            break;
+                        };
+                        if KEEP_SPACE && next == b' ' {
+                            break;
+                        }
+                        decoded = next;
                     }
-                    i += 3;
                     literal_start = i;
                     continue;
                 }
@@ -244,6 +257,12 @@ fn decode_url_to_writer<
             i += 1;
             literal_start = i;
         } else {
+            // Flush pending decoded bytes before scanning past literal bytes so the buffer
+            // length is not live across the memchr call.
+            if decoded_len > 0 {
+                emit::<W, O>(writer, &mut capture, &decoded_buf[..decoded_len])?;
+                decoded_len = 0;
+            }
             match find_special::<PLUS_AS_SPACE>(&url[i..]) {
                 Some(off) => i += off,
                 None => break,
@@ -309,6 +328,8 @@ pub fn decode_to_writer_with_observer<W: Write + ?Sized, O: Observer>(
     }
 }
 
+// Keep the eight option monomorphizations out of every caller's register allocation.
+#[inline(never)]
 fn decode_to_writer_inner<
     const KEEP_SPACE: bool,
     const PLUS_AS_SPACE: bool,
@@ -411,136 +432,102 @@ fn decode_in_place_inner<
     let scanner = options.url.scanner();
     let len = data.len();
     let mut r = 0;
-    let mut w = 0;
+    // `pending` is the source start of literal bytes not yet moved to `written`;
+    // `written <= pending <= r` keeps decoding writes behind unread source bytes.
+    let mut written = 0;
+    let mut pending = 0;
     let mut changed = false;
 
     while r < len {
         let Some(m) = scanner.next_match(data, r) else {
-            if w != r {
-                data.copy_within(r..len, w);
-            }
-            w += len - r;
-            break;
+            break
         };
-        if m.start > r {
-            if w != r {
-                data.copy_within(r..m.start, w);
-            }
-            w += m.start - r;
-        }
 
         let mut original = Vec::new();
         if O::ENABLED {
             original.extend_from_slice(&data[m.start..m.valid_end]);
         }
+        let url_dst_start = written + (m.start - pending);
 
-        let dst_start = w;
-        let (new_w, url_changed) = decode_url_in_place::<KEEP_SPACE, PLUS_AS_SPACE, STRICT>(
-            data,
-            m.start,
-            m.valid_end,
-            w,
-        )?;
+        let mut url_changed = false;
+        let mut i = m.start;
+        while i < m.valid_end {
+            let byte = data[i];
+            if byte == b'%' {
+                if i + 2 < m.valid_end {
+                    if let Some(mut decoded) = decode_hex_pair(data[i + 1], data[i + 2]) {
+                        if KEEP_SPACE && decoded == b' ' {
+                            i += 3;
+                            continue;
+                        }
+                        flush_literal(data, &mut written, &mut pending, i);
+                        url_changed = true;
+                        // Consecutive escapes have no literal bytes between them.
+                        loop {
+                            data[written] = decoded;
+                            written += 1;
+                            pending = i + 3;
+                            i += 3;
+                            if i + 2 >= m.valid_end || data[i] != b'%' {
+                                break;
+                            }
+                            let Some(next) = decode_hex_pair(data[i + 1], data[i + 2]) else {
+                                break;
+                            };
+                            if KEEP_SPACE && next == b' ' {
+                                break;
+                            }
+                            decoded = next;
+                        }
+                        continue;
+                    }
+                }
+                if STRICT {
+                    return Err(Error::InvalidEscape { offset: i });
+                }
+                i += 1;
+            } else if PLUS_AS_SPACE && byte == b'+' {
+                flush_literal(data, &mut written, &mut pending, i);
+                data[written] = b' ';
+                written += 1;
+                pending = i + 1;
+                url_changed = true;
+                i += 1;
+            } else {
+                match find_special_range::<PLUS_AS_SPACE>(data, i, m.valid_end) {
+                    Some(next) => i = next,
+                    None => break,
+                }
+            }
+        }
+
         if url_changed {
             changed = true;
             if O::ENABLED {
-                observer.on_change(&original, &data[dst_start..new_w]);
+                flush_literal(data, &mut written, &mut pending, m.valid_end);
+                observer.on_change(&original, &data[url_dst_start..written]);
             }
-        }
-        w = new_w;
-
-        if m.valid_end < m.raw_end {
-            let n = m.raw_end - m.valid_end;
-            if w != m.valid_end {
-                data.copy_within(m.valid_end..m.raw_end, w);
-            }
-            w += n;
         }
         r = m.raw_end;
     }
 
-    Ok(InPlaceOutcome { len: w, changed })
+    flush_literal(data, &mut written, &mut pending, len);
+    Ok(InPlaceOutcome {
+        len: written,
+        changed,
+    })
 }
 
-fn decode_url_in_place<const KEEP_SPACE: bool, const PLUS_AS_SPACE: bool, const STRICT: bool>(
-    data: &mut [u8],
-    src_start: usize,
-    src_end: usize,
-    mut dst: usize,
-) -> Result<(usize, bool)> {
-    let mut changed = false;
-    let mut i = src_start;
-
-    let Some(first) = find_special_range::<PLUS_AS_SPACE>(data, i, src_end) else {
-        if dst != i {
-            data.copy_within(i..src_end, dst);
+/// Move pending literal bytes `*pending..end` down to `*written` unless both cursors coincide.
+#[inline(always)]
+fn flush_literal(data: &mut [u8], written: &mut usize, pending: &mut usize, end: usize) {
+    if end > *pending {
+        if *written != *pending {
+            data.copy_within(*pending..end, *written);
         }
-        return Ok((dst + (src_end - i), false));
-    };
-
-    if first > i {
-        if dst != i {
-            data.copy_within(i..first, dst);
-        }
-        dst += first - i;
-        i = first;
+        *written += end - *pending;
+        *pending = end;
     }
-    let mut literal_start = i;
-
-    while i < src_end {
-        let byte = data[i];
-        if byte == b'%' {
-            if i + 2 < src_end {
-                if let Some(decoded) = decode_hex_pair(data[i + 1], data[i + 2]) {
-                    if KEEP_SPACE && decoded == b' ' {
-                        i += 3;
-                        continue;
-                    }
-                    changed = true;
-                    if i > literal_start {
-                        if dst != literal_start {
-                            data.copy_within(literal_start..i, dst);
-                        }
-                        dst += i - literal_start;
-                    }
-                    data[dst] = decoded;
-                    dst += 1;
-                    i += 3;
-                    literal_start = i;
-                    continue;
-                }
-            }
-            if STRICT {
-                return Err(Error::InvalidEscape { offset: i });
-            }
-            i += 1;
-        } else if PLUS_AS_SPACE && byte == b'+' {
-            changed = true;
-            if i > literal_start {
-                if dst != literal_start {
-                    data.copy_within(literal_start..i, dst);
-                }
-                dst += i - literal_start;
-            }
-            data[dst] = b' ';
-            dst += 1;
-            i += 1;
-            literal_start = i;
-        } else {
-            match find_special_range::<PLUS_AS_SPACE>(data, i, src_end) {
-                Some(next) => i = next,
-                None => break,
-            }
-        }
-    }
-
-    if literal_start < src_end {
-        if dst != literal_start {
-            data.copy_within(literal_start..src_end, dst);
-        }
-        dst += src_end - literal_start;
-    }
-    Ok((dst, changed))
 }
 
 // ============================================================================
@@ -678,18 +665,18 @@ pub fn decode_file_with_observer<O: Observer>(
     observer: &mut O,
 ) -> Result<FileOutcome> {
     let path = path.as_ref();
-    let metadata = fs::metadata(path).context(ReadInputSnafu)?;
-    let file_len = metadata.len();
-    if file_len == 0 {
+    let writable = !options.dry_run && matches!(options.strategy, WriteStrategy::InPlace);
+    let Some(input) = open_input(path, writable)? else {
         return Ok(FileOutcome { changed: false });
-    }
+    };
+    let file_len = input.metadata.len();
 
     if options.dry_run {
-        return decode_file_dry(path, file_len, options, observer);
+        return decode_file_dry(input, file_len, options, observer);
     }
     match options.strategy {
-        WriteStrategy::Atomic => decode_file_atomic(path, file_len, &metadata, options, observer),
-        WriteStrategy::InPlace => decode_file_in_place(path, file_len, options, observer),
+        WriteStrategy::Atomic => decode_file_atomic(path, input, file_len, options, observer),
+        WriteStrategy::InPlace => decode_file_in_place(path, input, file_len, options, observer),
     }
 }
 
@@ -702,19 +689,117 @@ pub fn decode_files(paths: &[PathBuf], options: &FileOptions) -> Vec<Result<File
         .collect()
 }
 
-fn decode_file_dry<O: Observer>(
+struct OpenedInput {
+    file: fs::File,
+    metadata: fs::Metadata,
+    writable: bool,
+}
+
+/// Opens the input once and derives metadata from the handle.
+fn open_input(path: &Path, writable: bool) -> Result<Option<OpenedInput>> {
+    if writable {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => return opened(file, true),
+            Err(read_write_error) => {
+                return match fs::File::open(path) {
+                    Ok(file) => {
+                        let metadata = file.metadata().context(ReadInputSnafu)?;
+                        if metadata.len() == 0 {
+                            return Ok(None);
+                        }
+                        if metadata.len() >= SMALL_FILE_THRESHOLD {
+                            return Err(read_write_error).context(OpenInputSnafu { path });
+                        }
+                        Ok(Some(OpenedInput {
+                            file,
+                            metadata,
+                            writable: false,
+                        }))
+                    },
+                    Err(read_error) => open_error_in_place(path, read_write_error, read_error),
+                };
+            },
+        }
+    }
+    match fs::File::open(path) {
+        Ok(file) => opened(file, false),
+        Err(err) => open_error(path, err),
+    }
+}
+
+fn opened(file: fs::File, writable: bool) -> Result<Option<OpenedInput>> {
+    let metadata = file.metadata().context(ReadInputSnafu)?;
+    if metadata.len() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(OpenedInput {
+        file,
+        metadata,
+        writable,
+    }))
+}
+
+/// Preserves the metadata-first error variant and empty-file short circuit when opening fails.
+#[cold]
+fn open_error(path: &Path, err: io::Error) -> Result<Option<OpenedInput>> {
+    let metadata = fs::metadata(path).context(ReadInputSnafu)?;
+    let file_len = metadata.len();
+    if file_len == 0 {
+        return Ok(None);
+    }
+    if file_len < SMALL_FILE_THRESHOLD {
+        Err(err).context(ReadInputSnafu)
+    } else {
+        Err(err).context(OpenInputSnafu { path })
+    }
+}
+
+#[cold]
+fn open_error_in_place(
     path: &Path,
+    read_write_error: io::Error,
+    read_error: io::Error,
+) -> Result<Option<OpenedInput>> {
+    let metadata = fs::metadata(path).context(ReadInputSnafu)?;
+    let file_len = metadata.len();
+    if file_len == 0 {
+        return Ok(None);
+    }
+    if file_len < SMALL_FILE_THRESHOLD {
+        Err(read_error).context(ReadInputSnafu)
+    } else {
+        Err(read_write_error).context(OpenInputSnafu { path })
+    }
+}
+
+/// Reads the file through an existing handle without an extra fstat or EOF probe.
+fn read_small_file(file: &fs::File, file_len: u64) -> Result<Vec<u8>> {
+    // Callers only pass lengths below SMALL_FILE_THRESHOLD.
+    #[allow(clippy::cast_possible_truncation)]
+    let mut buf = Vec::with_capacity(file_len as usize);
+    file.take(file_len)
+        .read_to_end(&mut buf)
+        .context(ReadInputSnafu)?;
+    Ok(buf)
+}
+
+fn decode_file_dry<O: Observer>(
+    input: OpenedInput,
     file_len: u64,
     options: &FileOptions,
     observer: &mut O,
 ) -> Result<FileOutcome> {
     let mut sink = io::sink();
     let changed = if file_len < SMALL_FILE_THRESHOLD {
-        let buf = fs::read(path).context(ReadInputSnafu)?;
+        let buf = read_small_file(&input.file, file_len)?;
+        drop(input);
         decode_to_writer_with_observer(&buf, &mut sink, &options.decode, observer)?
     } else {
-        let file = fs::File::open(path).context(OpenInputSnafu { path })?;
-        let mmap = unsafe { MmapOptions::new().map(&file).context(ReadInputSnafu)? };
+        let mmap = unsafe {
+            MmapOptions::new()
+                .map(&input.file)
+                .context(ReadInputSnafu)?
+        };
         #[cfg(unix)]
         let _ = mmap.advise(memmap2::Advice::Sequential);
         decode_to_writer_with_observer(&mmap, &mut sink, &options.decode, observer)?
@@ -724,15 +809,17 @@ fn decode_file_dry<O: Observer>(
 
 fn decode_file_atomic<O: Observer>(
     path: &Path,
+    input: OpenedInput,
     file_len: u64,
-    metadata: &fs::Metadata,
     options: &FileOptions,
     observer: &mut O,
 ) -> Result<FileOutcome> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let OpenedInput { file, metadata, .. } = input;
 
     if file_len < SMALL_FILE_THRESHOLD {
-        let mut buf = fs::read(path).context(ReadInputSnafu)?;
+        let mut buf = read_small_file(&file, file_len)?;
+        drop(file);
         let outcome = decode_in_place_with_observer(&mut buf, &options.decode, observer)?;
         if outcome.changed {
             buf.truncate(outcome.len);
@@ -750,7 +837,6 @@ fn decode_file_atomic<O: Observer>(
         });
     }
 
-    let file = fs::File::open(path).context(OpenInputSnafu { path })?;
     let mmap = unsafe { MmapOptions::new().map(&file).context(ReadInputSnafu)? };
     #[cfg(unix)]
     let _ = mmap.advise(memmap2::Advice::Sequential);
@@ -776,34 +862,46 @@ fn decode_file_atomic<O: Observer>(
 
 fn decode_file_in_place<O: Observer>(
     path: &Path,
+    input: OpenedInput,
     file_len: u64,
     options: &FileOptions,
     observer: &mut O,
 ) -> Result<FileOutcome> {
+    let OpenedInput { file, writable, .. } = input;
+
     if file_len < SMALL_FILE_THRESHOLD {
-        let mut buf = fs::read(path).context(ReadInputSnafu)?;
+        let mut buf = read_small_file(&file, file_len)?;
         let outcome = decode_in_place_with_observer(&mut buf, &options.decode, observer)?;
         if outcome.changed {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .context(OpenInputSnafu { path })?;
-            (&file)
-                .write_all(&buf[..outcome.len])
-                .context(WriteBackSnafu { path })?;
-            file.set_len(outcome.len as u64)
-                .context(WriteBackSnafu { path })?;
+            if writable {
+                let mut writer = &file;
+                writer
+                    .seek(SeekFrom::Start(0))
+                    .context(WriteBackSnafu { path })?;
+                writer
+                    .write_all(&buf[..outcome.len])
+                    .context(WriteBackSnafu { path })?;
+                file.set_len(outcome.len as u64)
+                    .context(WriteBackSnafu { path })?;
+            } else {
+                drop(file);
+                let write_file = OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .context(OpenInputSnafu { path })?;
+                (&write_file)
+                    .write_all(&buf[..outcome.len])
+                    .context(WriteBackSnafu { path })?;
+                write_file
+                    .set_len(outcome.len as u64)
+                    .context(WriteBackSnafu { path })?;
+            }
         }
         return Ok(FileOutcome {
             changed: outcome.changed,
         });
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .context(OpenInputSnafu { path })?;
     let mut mmap = unsafe { MmapOptions::new().map_mut(&file).context(ReadInputSnafu)? };
     #[cfg(unix)]
     let _ = mmap.advise(memmap2::Advice::Sequential);
@@ -926,6 +1024,67 @@ mod tests {
             decode_percent(b"a%20b+c", &opts).unwrap().as_ref(),
             b"a%20b c"
         );
+    }
+
+    #[test]
+    fn test_escape_runs_and_kept_space() {
+        let input = "x https://a.com/%41%42%20%43%44 y https://b.com/%E5%A4%A9";
+        let expected = "x https://a.com/AB%20CD y https://b.com/天";
+        let opts = DecodeOptions::new().with_space(SpaceMode::KeepEncoded);
+        assert_eq!(decode_str(input, &opts).unwrap(), expected);
+
+        let mut buf = input.as_bytes().to_vec();
+        let outcome = decode_in_place(&mut buf, &opts).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(std::str::from_utf8(&buf[..outcome.len]).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_observer_spans_and_unescaped_url() {
+        #[derive(Default)]
+        struct Collect(Vec<(Vec<u8>, Vec<u8>)>);
+        impl Observer for Collect {
+            fn on_change(&mut self, original: &[u8], decoded: &[u8]) {
+                self.0.push((original.to_vec(), decoded.to_vec()));
+            }
+        }
+
+        let input = "https://a.com/%41tail mid https://b.com/plain https://c.com/%41%20tail";
+        let expected = "https://a.com/Atail mid https://b.com/plain https://c.com/A tail";
+        let opts = DecodeOptions::new();
+
+        let mut observer = Collect::default();
+        assert_eq!(
+            decode_str_with_observer(input, &opts, &mut observer).unwrap(),
+            expected
+        );
+        let writer_pairs = std::mem::take(&mut observer.0);
+
+        let mut buf = input.as_bytes().to_vec();
+        let outcome = decode_in_place_with_observer(&mut buf, &opts, &mut observer).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(std::str::from_utf8(&buf[..outcome.len]).unwrap(), expected);
+        assert_eq!(observer.0, writer_pairs);
+        assert_eq!(writer_pairs.len(), 2);
+        assert_eq!(writer_pairs[0].0, b"https://a.com/%41tail");
+        assert_eq!(writer_pairs[0].1, b"https://a.com/Atail");
+        assert_eq!(writer_pairs[1].0, b"https://c.com/%41%20tail");
+        assert_eq!(writer_pairs[1].1, b"https://c.com/A tail");
+    }
+
+    #[test]
+    fn test_strict_offset_after_previous_url() {
+        let input = b"http://a.com/%41 plus http://b.com/%ZZ";
+        let expected_offset = input.windows(3).position(|w| w == b"%ZZ").unwrap();
+        let opts = DecodeOptions::new().with_strict(true);
+
+        let mut buf = input.to_vec();
+        let err = decode_in_place(&mut buf, &opts).unwrap_err();
+        assert!(matches!(err, Error::InvalidEscape { offset } if offset == expected_offset));
+
+        let mut out = Vec::new();
+        let err = decode_to_writer(input, &mut out, &opts).unwrap_err();
+        assert!(matches!(err, Error::InvalidEscape { offset } if offset == expected_offset));
     }
 
     #[test]
@@ -1091,6 +1250,49 @@ mod tests {
         let outcome = decode_file(&t1, &opts).unwrap();
         assert!(outcome.changed);
         assert_eq!(fs::read_to_string(t1).unwrap(), content);
+    }
+
+    #[test]
+    fn test_decode_file_equal_length_change() {
+        let input = "https://a.com/?q=hello+world";
+        let expected = "https://a.com/?q=hello world";
+        assert_eq!(input.len(), expected.len());
+        let base = FileOptions::new().with_decode(DecodeOptions::new().with_plus_as_space(true));
+
+        let temp = NamedTempFile::new().unwrap();
+        let t1 = temp.into_temp_path();
+        fs::write(&t1, input).unwrap();
+        let outcome = decode_file(&t1, &base.clone().with_dry_run(true)).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(fs::read_to_string(&t1).unwrap(), input);
+
+        for strategy in [WriteStrategy::Atomic, WriteStrategy::InPlace] {
+            let temp = NamedTempFile::new().unwrap();
+            let t1 = temp.into_temp_path();
+            fs::write(&t1, input).unwrap();
+            let options = base.clone().with_strategy(strategy);
+            let outcome = decode_file(&t1, &options).unwrap();
+            assert!(outcome.changed);
+            assert_eq!(fs::read_to_string(&t1).unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_decode_file_atomic_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = NamedTempFile::new().unwrap();
+        let t1 = temp.into_temp_path();
+        fs::write(&t1, "https://a.com/%E5%A4%A9").unwrap();
+        fs::set_permissions(&t1, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let outcome = decode_file(&t1, &FileOptions::new()).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(
+            fs::metadata(&t1).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 
     #[test]

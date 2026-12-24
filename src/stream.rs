@@ -4,10 +4,26 @@ use snafu::ResultExt;
 
 use crate::{
     error::{ReadInputSnafu, Result},
-    options::DecodeOptions,
+    options::{DecodeOptions, UrlScanner},
 };
 
 const READ_BUF_SIZE: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+enum Carry {
+    /// `pending` is empty or ends in a partial URL prefix; rescan it from the start on the next
+    /// push.
+    Scan,
+    /// `pending` starts with an open URL; all bytes after its prefix are valid URL body bytes.
+    OpenUrl,
+}
+
+enum ScanResult {
+    /// An open URL starts at `cut`.
+    Open { cut: usize },
+    /// All bytes before `cut` are safe; the tail is empty or a partial URL prefix.
+    Partial { cut: usize },
+}
 
 /// Incremental decoder for URL-containing byte streams.
 ///
@@ -18,6 +34,7 @@ pub struct StreamDecoder {
     options: DecodeOptions,
     pending: Vec<u8>,
     changed: bool,
+    carry: Carry,
 }
 
 impl StreamDecoder {
@@ -28,18 +45,51 @@ impl StreamDecoder {
             options,
             pending: Vec::new(),
             changed: false,
+            carry: Carry::Scan,
         }
     }
 
     /// Feed one chunk and write output that further input cannot change.
     pub fn push<W: Write + ?Sized>(&mut self, chunk: &[u8], writer: &mut W) -> Result<()> {
-        self.pending.extend_from_slice(chunk);
-        let cut = self.safe_cut();
-        if cut > 0 {
-            self.changed |= crate::decode_to_writer(&self.pending[..cut], writer, &self.options)?;
-            self.pending.drain(..cut);
+        if chunk.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let old_len = self.pending.len();
+        self.pending.extend_from_slice(chunk);
+        let new_len = self.pending.len();
+        let scanner = self.options.url.scanner();
+        let (cut, next_carry) = match self.carry {
+            Carry::OpenUrl => {
+                let raw_end = scanner.scan_url_body(&self.pending, old_len);
+                if raw_end == new_len {
+                    return Ok(());
+                }
+                match scan_from(&scanner, &self.pending, raw_end) {
+                    ScanResult::Open { cut } => (cut, Carry::OpenUrl),
+                    ScanResult::Partial { cut } => (cut, Carry::Scan),
+                }
+            },
+            Carry::Scan => match scan_from(&scanner, &self.pending, 0) {
+                ScanResult::Open { cut } => (cut, Carry::OpenUrl),
+                ScanResult::Partial { cut } => (cut, Carry::Scan),
+            },
+        };
+        if cut == 0 {
+            self.carry = next_carry;
+            return Ok(());
+        }
+        match crate::decode_to_writer(&self.pending[..cut], writer, &self.options) {
+            Ok(changed) => {
+                self.changed |= changed;
+                self.consume_prefix(cut);
+                self.carry = if cut == new_len { Carry::Scan } else { next_carry };
+                Ok(())
+            },
+            Err(err) => {
+                self.carry = Carry::Scan;
+                Err(err)
+            },
+        }
     }
 
     /// Flush remaining bytes and report whether the whole stream changed.
@@ -51,25 +101,33 @@ impl StreamDecoder {
         Ok(self.changed)
     }
 
-    /// Length of the prefix of `pending` that no future byte can change.
-    fn safe_cut(&self) -> usize {
-        let pending = &self.pending;
-        let scanner = self.options.url.scanner();
-        let mut pos = 0;
-        while pos < pending.len() {
-            match scanner.next_match(pending, pos) {
-                Some(m) => {
-                    // An open URL may still grow or pull trailing bytes into its suffix.
-                    if m.raw_end == pending.len() {
-                        return m.start;
-                    }
-                    pos = m.raw_end;
-                },
-                None => break,
-            }
+    fn consume_prefix(&mut self, cut: usize) {
+        let len = self.pending.len();
+        if cut == len {
+            self.pending.clear();
+        } else {
+            self.pending.copy_within(cut.., 0);
+            self.pending.truncate(len - cut);
         }
-        let hold = self.options.url.partial_prefix_len(&pending[pos..]);
-        pending.len() - hold
+    }
+}
+
+fn scan_from(scanner: &UrlScanner<'_>, pending: &[u8], mut pos: usize) -> ScanResult {
+    while pos < pending.len() {
+        match scanner.next_match(pending, pos) {
+            Some(m) => {
+                // An open URL may still grow or pull trailing bytes into its suffix.
+                if m.raw_end == pending.len() {
+                    return ScanResult::Open { cut: m.start };
+                }
+                pos = m.raw_end;
+            },
+            None => break,
+        }
+    }
+    let hold = scanner.partial_prefix_len(&pending[pos..]);
+    ScanResult::Partial {
+        cut: pending.len() - hold,
     }
 }
 
@@ -94,10 +152,21 @@ pub fn decode_reader<R: Read + ?Sized, W: Write + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode_bytes;
+    use crate::{CharSet, UrlRule, decode_bytes};
 
     const SAMPLE: &[u8] =
         b"a http://a.com/%E5%A4%A9 b https://b.com/%20%21) tail https://c.com/x%25y http no url";
+
+    fn decode_chunked(input: &[u8], options: &DecodeOptions, chunk_size: usize) -> (Vec<u8>, bool) {
+        let mut decoder = StreamDecoder::new(options.clone());
+        let mut out = Vec::new();
+        let mut changed = false;
+        for chunk in input.chunks(chunk_size) {
+            decoder.push(chunk, &mut out).unwrap();
+        }
+        changed |= decoder.finish(&mut out).unwrap();
+        (out, changed)
+    }
 
     #[test]
     fn chunked_matches_whole() {
@@ -109,16 +178,48 @@ mod tests {
         );
 
         for chunk_size in [1, 2, 3, 5, 7, 13, 64] {
-            let mut decoder = StreamDecoder::new(options.clone());
-            let mut out = Vec::new();
-            let mut changed = false;
-            for chunk in SAMPLE.chunks(chunk_size) {
-                decoder.push(chunk, &mut out).unwrap();
-            }
-            changed |= decoder.finish(&mut out).unwrap();
+            let (out, changed) = decode_chunked(SAMPLE, &options, chunk_size);
             assert_eq!(out, expected.as_ref(), "chunk size {chunk_size}");
             assert!(changed);
         }
+    }
+
+    #[test]
+    fn custom_rule_chunked_matches_whole() {
+        let custom_prefix =
+            DecodeOptions::new().with_url(UrlRule::http().with_prefixes(["ftp://"]));
+        let input = b"a ftp://x.com/%E5%A4%A9 and https://y.com/%20) tail";
+        let expected = decode_bytes(input, &custom_prefix).unwrap();
+        for chunk_size in [1, 2, 3, 5, 7, 13, 64] {
+            let (out, _) = decode_chunked(input, &custom_prefix, chunk_size);
+            assert_eq!(out, expected.as_ref(), "chunk size {chunk_size}");
+        }
+
+        let custom_chars = DecodeOptions::new().with_url(
+            UrlRule::http()
+                .with_url_chars(CharSet::DEFAULT_URL.union(CharSet::from_bytes(b"[]")))
+                .with_url_end_chars(CharSet::DEFAULT_URL_END.union(CharSet::from_bytes(b"]"))),
+        );
+        let input = b"https://a.com/[%E5%A4%A9] tail https://b.com/%20]";
+        let expected = decode_bytes(input, &custom_chars).unwrap();
+        for chunk_size in [1, 2, 3, 5, 7, 13, 64] {
+            let (out, _) = decode_chunked(input, &custom_chars, chunk_size);
+            assert_eq!(out, expected.as_ref(), "chunk size {chunk_size}");
+        }
+    }
+
+    #[test]
+    fn empty_chunks_keep_state() {
+        let options = DecodeOptions::new();
+        let mut decoder = StreamDecoder::new(options.clone());
+        let mut out = Vec::new();
+        for chunk in SAMPLE.chunks(7) {
+            decoder.push(&[], &mut out).unwrap();
+            decoder.push(chunk, &mut out).unwrap();
+            decoder.push(&[], &mut out).unwrap();
+        }
+        assert!(decoder.finish(&mut out).unwrap());
+        assert_eq!(out, decode_bytes(SAMPLE, &options).unwrap().as_ref());
     }
 
     #[test]
