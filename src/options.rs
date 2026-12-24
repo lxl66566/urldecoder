@@ -1,6 +1,6 @@
 use std::{fmt, sync::Arc};
 
-use memchr::{memchr, memmem::Finder};
+use memchr::{memchr, memchr2, memchr3};
 
 /// ASCII character bitmap used for fast URL scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,13 +147,69 @@ pub struct UrlRule {
 #[derive(Clone)]
 enum Prefixes {
     Http { http: bool, https: bool },
-    Custom(Arc<[CustomPrefix]>),
+    Custom(Arc<CustomPrefixes>),
 }
 
 #[derive(Clone)]
-struct CustomPrefix {
-    bytes: Arc<[u8]>,
-    finder: Finder<'static>,
+struct CustomPrefixes {
+    prefixes: Box<[Box<[u8]>]>,
+    first: FirstBytes,
+}
+
+/// Distinct first bytes of custom prefixes, dispatching to memchr for up to three.
+#[derive(Clone)]
+enum FirstBytes {
+    Empty,
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+    Many(CharSet),
+}
+
+impl CustomPrefixes {
+    fn new(prefixes: Vec<Vec<u8>>) -> Self {
+        let mut seen = [false; 256];
+        let mut unique: Vec<u8> = Vec::with_capacity(prefixes.len());
+        for prefix in &prefixes {
+            let byte = prefix[0];
+            if !seen[byte as usize] {
+                seen[byte as usize] = true;
+                unique.push(byte);
+            }
+        }
+        let first = match unique.as_slice() {
+            [] => FirstBytes::Empty,
+            [a] => FirstBytes::One(*a),
+            [a, b] => FirstBytes::Two(*a, *b),
+            [a, b, c] => FirstBytes::Three(*a, *b, *c),
+            _ => {
+                let mut set = CharSet::empty();
+                for byte in unique {
+                    set.insert(byte);
+                }
+                FirstBytes::Many(set)
+            },
+        };
+        Self {
+            prefixes: prefixes.into_iter().map(Vec::into_boxed_slice).collect(),
+            first,
+        }
+    }
+
+    fn find_next_first(&self, input: &[u8], from: usize) -> Option<usize> {
+        if from >= input.len() {
+            return None;
+        }
+        let hay = &input[from..];
+        let off = match &self.first {
+            FirstBytes::Empty => return None,
+            FirstBytes::One(a) => memchr(*a, hay)?,
+            FirstBytes::Two(a, b) => memchr2(*a, *b, hay)?,
+            FirstBytes::Three(a, b, c) => memchr3(*a, *b, *c, hay)?,
+            FirstBytes::Many(set) => hay.iter().position(|&b| set.contains(b))?,
+        };
+        Some(from + off)
+    }
 }
 
 impl fmt::Debug for UrlRule {
@@ -216,17 +272,7 @@ impl UrlRule {
             let https = list.iter().any(|p| p.as_slice() == b"https://");
             self.prefixes = Prefixes::Http { http, https };
         } else {
-            let custom: Vec<CustomPrefix> = list
-                .into_iter()
-                .map(|bytes| {
-                    let finder = Finder::new(&bytes).into_owned();
-                    CustomPrefix {
-                        bytes: bytes.into(),
-                        finder,
-                    }
-                })
-                .collect();
-            self.prefixes = Prefixes::Custom(custom.into());
+            self.prefixes = Prefixes::Custom(Arc::new(CustomPrefixes::new(list)));
         }
         self
     }
@@ -257,7 +303,7 @@ impl UrlRule {
                 }
                 out
             },
-            Prefixes::Custom(prefixes) => prefixes.iter().map(|p| p.bytes.to_vec()).collect(),
+            Prefixes::Custom(prefixes) => prefixes.prefixes.iter().map(|p| p.to_vec()).collect(),
         }
     }
 
@@ -324,14 +370,15 @@ impl UrlRule {
             },
             Prefixes::Custom(prefixes) => {
                 let max = prefixes
+                    .prefixes
                     .iter()
-                    .map(|p| p.bytes.len().saturating_sub(1))
+                    .map(|p| p.len().saturating_sub(1))
                     .max()
                     .unwrap_or(0)
                     .min(tail.len());
                 for k in (1..=max).rev() {
                     let suffix = &tail[tail.len() - k..];
-                    if prefixes.iter().any(|p| p.bytes.starts_with(suffix)) {
+                    if prefixes.prefixes.iter().any(|p| p.starts_with(suffix)) {
                         return k;
                     }
                 }
@@ -435,25 +482,22 @@ impl UrlScanner<'_> {
         None
     }
 
-    #[cold]
-    #[inline(never)]
     fn next_custom(
         &self,
         input: &[u8],
         from: usize,
-        prefixes: &[CustomPrefix],
+        prefixes: &CustomPrefixes,
     ) -> Option<UrlMatch> {
-        let mut best: Option<(usize, usize)> = None;
-        for prefix in prefixes {
-            if let Some(off) = prefix.finder.find(&input[from..]) {
-                let start = from + off;
-                if best.is_none_or(|(best_start, _)| start < best_start) {
-                    best = Some((start, prefix.bytes.len()));
-                }
+        let mut pos = from;
+        while let Some(start) = prefixes.find_next_first(input, pos) {
+            let rest = &input[start..];
+            // Prefix list order breaks ties when several prefixes match at the same position.
+            if let Some(prefix) = prefixes.prefixes.iter().find(|p| rest.starts_with(p)) {
+                return Some(self.finish_match(input, start, prefix.len()));
             }
+            pos = start + 1;
         }
-        let (start, prefix_len) = best?;
-        Some(self.finish_match(input, start, prefix_len))
+        None
     }
 }
 
@@ -726,19 +770,13 @@ mod tests {
     fn custom_http(http: bool, https: bool) -> UrlRule {
         let mut prefixes = Vec::new();
         if http {
-            prefixes.push(CustomPrefix {
-                bytes: Arc::from(&b"http://"[..]),
-                finder: Finder::new(b"http://").into_owned(),
-            });
+            prefixes.push(b"http://".to_vec());
         }
         if https {
-            prefixes.push(CustomPrefix {
-                bytes: Arc::from(&b"https://"[..]),
-                finder: Finder::new(b"https://").into_owned(),
-            });
+            prefixes.push(b"https://".to_vec());
         }
         UrlRule {
-            prefixes: Prefixes::Custom(prefixes.into()),
+            prefixes: Prefixes::Custom(Arc::new(CustomPrefixes::new(prefixes))),
             url_chars: CharSet::DEFAULT_URL,
             url_end_chars: CharSet::DEFAULT_URL_END,
         }
@@ -887,6 +925,27 @@ mod tests {
         check_http_rules_equivalent(true, true);
         check_http_rules_equivalent(true, false);
         check_http_rules_equivalent(false, true);
+    }
+
+    #[test]
+    fn custom_prefixes_mixed_and_many_first_bytes() {
+        let mixed = DecodeOptions::new()
+            .with_url(UrlRule::http().with_prefixes(["ftp://", "http://", "https://"]));
+        let input = b"k:v http:a https:b ftp://x/%E5%A4%A9 http://y/%E5%A4%A9 ftp://";
+        let decoded = crate::decode_bytes(input, &mixed).unwrap();
+        assert_eq!(
+            decoded.as_ref(),
+            "k:v http:a https:b ftp://x/天 http://y/天 ftp://".as_bytes()
+        );
+
+        let many = DecodeOptions::new()
+            .with_url(UrlRule::http().with_prefixes(["aa://", "bb://", "cc://", "dd://"]));
+        let input = b"aa://x/%E5%A4%A9 bb://y/%E5%A4%A9 cc://z/%E5%A4%A9 dd://w/%E5%A4%A9";
+        let decoded = crate::decode_bytes(input, &many).unwrap();
+        assert_eq!(
+            decoded.as_ref(),
+            "aa://x/天 bb://y/天 cc://z/天 dd://w/天".as_bytes()
+        );
     }
 
     #[test]

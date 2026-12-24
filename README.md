@@ -90,16 +90,16 @@ String/text content: 90% ordinary ASCII text + 10% URL-encoded strings.
 <!-- prettier-ignore -->
 | Use Case                                                    | throughput          |
 |-------------------------------------------------------------|---------------------|
-| Single-threaded `decode_to_writer` into `io::sink`          | 13.83 GiB/s         |
-| Single-threaded `decode_in_place` (includes harness clone)  | 1.856 GiB/s         |
-| Single-file 32 KB dry run (read only)                       | 5.019 GiB/s         |
-| Single-file 32 KB decode, atomic write                      | 768.9 MiB/s         |
-| Single-file 32 KB decode, in place                          | 1.169 GiB/s         |
-| Single-file 10 MB dry run (read only)                       | 8.256 GiB/s         |
-| Single-file 10 MB decode, atomic write                      | 1.19 GiB/s         |
-| Single-file 10 MB decode, in place                          | 2.045 GiB/s         |
-| 32 × 32 KB files parallel dry run (`decode_files`)          | 28.61 GiB/s         |
-| 32 × 32 KB files parallel decode (`decode_files`)           | 1.021 GiB/s          |
+| Single-threaded `decode_to_writer` into `io::sink`          | 15.08 GiB/s         |
+| Single-threaded `decode_in_place` (includes harness clone)  | 1.872 GiB/s         |
+| Single-file 32 KB dry run (read only)                       | 5.176 GiB/s         |
+| Single-file 32 KB decode, atomic write                      | 787.3 MiB/s         |
+| Single-file 32 KB decode, in place                          | 1.197 GiB/s         |
+| Single-file 10 MB dry run (read only)                       | 8.624 GiB/s         |
+| Single-file 10 MB decode, atomic write                      | 1.224 GiB/s         |
+| Single-file 10 MB decode, in place                          | 2.222 GiB/s         |
+| 32 × 32 KB files parallel dry run (`decode_files`)          | 29.05 GiB/s         |
+| 32 × 32 KB files parallel decode (`decode_files`)           | 1.03 GiB/s          |
 
 ```sh
 cargo bench --bench single_thread

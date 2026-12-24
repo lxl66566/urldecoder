@@ -46,6 +46,7 @@ pub use observer::{NoOpObserver, Observer};
 pub use options::*;
 use rayon::prelude::*;
 use snafu::ResultExt;
+pub use stream::{StreamDecoder, decode_reader};
 use tempfile::NamedTempFile;
 
 const SMALL_FILE_THRESHOLD: u64 = 256 * 1024;
@@ -156,7 +157,11 @@ impl<'a> CowWriter<'a> {
     fn finish(self) -> Cow<'a, [u8]> {
         match self.buf {
             Some(buf) => Cow::Owned(buf),
-            None => Cow::Borrowed(self.input),
+            // Every write matched the input prefix while `buf` stayed empty. Reaching the end of
+            // the input means unchanged; stopping short means a trailing escape was removed and
+            // the output is a shorter prefix.
+            None if self.matched == self.input.len() => Cow::Borrowed(self.input),
+            None => Cow::Owned(self.input[..self.matched].to_vec()),
         }
     }
 }
@@ -803,7 +808,7 @@ fn open_input(path: &Path, writable: bool) -> Result<Option<OpenedInput>> {
                             writable: false,
                         }))
                     },
-                    Err(read_error) => open_error_in_place(path, read_write_error, read_error),
+                    Err(_) => open_error_in_place(path, read_write_error),
                 };
             },
         }
@@ -826,37 +831,21 @@ fn opened(file: fs::File, writable: bool) -> Result<Option<OpenedInput>> {
     }))
 }
 
-/// Preserves the metadata-first error variant and empty-file short circuit when opening fails.
+/// Preserves the empty-file short circuit and reports failed opens as [`Error::OpenInput`].
 #[cold]
 fn open_error(path: &Path, err: io::Error) -> Result<Option<OpenedInput>> {
-    let metadata = fs::metadata(path).context(ReadInputSnafu)?;
-    let file_len = metadata.len();
-    if file_len == 0 {
+    if fs::metadata(path).is_ok_and(|m| m.len() == 0) {
         return Ok(None);
     }
-    if file_len < SMALL_FILE_THRESHOLD {
-        Err(err).context(ReadInputSnafu)
-    } else {
-        Err(err).context(OpenInputSnafu { path })
-    }
+    Err(err).context(OpenInputSnafu { path })
 }
 
 #[cold]
-fn open_error_in_place(
-    path: &Path,
-    read_write_error: io::Error,
-    read_error: io::Error,
-) -> Result<Option<OpenedInput>> {
-    let metadata = fs::metadata(path).context(ReadInputSnafu)?;
-    let file_len = metadata.len();
-    if file_len == 0 {
+fn open_error_in_place(path: &Path, err: io::Error) -> Result<Option<OpenedInput>> {
+    if fs::metadata(path).is_ok_and(|m| m.len() == 0) {
         return Ok(None);
     }
-    if file_len < SMALL_FILE_THRESHOLD {
-        Err(read_error).context(ReadInputSnafu)
-    } else {
-        Err(read_write_error).context(OpenInputSnafu { path })
-    }
+    Err(err).context(OpenInputSnafu { path })
 }
 
 /// Reads the file through an existing handle without an extra fstat or EOF probe.
@@ -1113,6 +1102,18 @@ mod tests {
 
         let mut buf = b"https://a.com/%ZZ".to_vec();
         assert!(decode_in_place(&mut buf, &opts).is_err());
+    }
+
+    #[test]
+    fn test_trailing_escape_removed_to_prefix_byte() {
+        // `%25` decodes to `%`; the output is a strict prefix of the input.
+        let decoded = decode_str("http/https://p6//%25", &DecodeOptions::new()).unwrap();
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(decoded, "http/https://p6//%");
+
+        let decoded = decode_percent(b"%25", &DecodeOptions::new()).unwrap();
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(decoded.as_ref(), b"%");
     }
 
     #[test]
@@ -1405,6 +1406,20 @@ mod tests {
             fs::metadata(&t1).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[test]
+    fn test_missing_file_reports_open_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.txt");
+        for options in [
+            FileOptions::new(),
+            FileOptions::new().with_strategy(WriteStrategy::InPlace),
+            FileOptions::new().with_dry_run(true),
+        ] {
+            let err = decode_file(&path, &options).unwrap_err();
+            assert!(matches!(err, Error::OpenInput { .. }), "{err:?}");
+        }
     }
 
     #[test]
