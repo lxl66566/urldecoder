@@ -7,6 +7,7 @@ categories    = ["command-line-utilities", "development-tools"]
 description   = "High performance URL batch decoder"
 documentation = "https://github.com/lxl66566/urldecoder"
 edition       = "2024"
+exclude       = [".agents", ".github", ".tombi.toml"]
 keywords      = ["decode", "url"]
 license       = "MIT"
 name          = "urldecoder"

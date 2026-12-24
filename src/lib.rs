@@ -974,7 +974,7 @@ fn write_all_at_start(file: &fs::File, data: &[u8]) -> io::Result<()> {
 #[cfg(not(unix))]
 fn write_all_at_start(file: &fs::File, data: &[u8]) -> io::Result<()> {
     let mut writer = file;
-    std::io::Seek::seek(&mut writer, std::io::SeekFrom::Start(0))?;
+    io::Seek::seek(&mut writer, io::SeekFrom::Start(0))?;
     writer.write_all(data)
 }
 
