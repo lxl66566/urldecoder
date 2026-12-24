@@ -50,6 +50,7 @@ pub use stream::{StreamDecoder, decode_reader};
 use tempfile::NamedTempFile;
 
 const SMALL_FILE_THRESHOLD: u64 = 256 * 1024;
+const MAX_SYMLINK_HOPS: usize = 40;
 const IO_BUF_SIZE: usize = 64 * 1024;
 const DECODED_BUF_SIZE: usize = 128;
 const HEX_MAP: [u8; 256] = gen_hex_map();
@@ -883,6 +884,27 @@ fn decode_file_dry<O: Observer>(
     Ok(FileOutcome { changed })
 }
 
+/// Follows symlink chains so atomic replacement updates the target file and keeps the link.
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        let metadata = fs::symlink_metadata(&current).context(OpenInputSnafu { path })?;
+        if !metadata.file_type().is_symlink() {
+            return Ok(current);
+        }
+        let target = fs::read_link(&current).context(OpenInputSnafu { path })?;
+        current = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+    }
+    Err(io::Error::other("too many levels of symbolic links")).context(OpenInputSnafu { path })
+}
+
 fn decode_file_atomic<O: Observer>(
     path: &Path,
     input: OpenedInput,
@@ -890,7 +912,6 @@ fn decode_file_atomic<O: Observer>(
     options: &FileOptions,
     observer: &mut O,
 ) -> Result<FileOutcome> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let OpenedInput { file, metadata, .. } = input;
 
     if file_len < SMALL_FILE_THRESHOLD {
@@ -899,6 +920,8 @@ fn decode_file_atomic<O: Observer>(
         let outcome = decode_in_place_with_observer(&mut buf, &options.decode, observer)?;
         if outcome.changed {
             buf.truncate(outcome.len);
+            let target = resolve_write_target(path)?;
+            let parent = target.parent().unwrap_or_else(|| Path::new("."));
             let mut temp_file =
                 NamedTempFile::new_in(parent).context(CreateTempSnafu { dir: parent })?;
             temp_file.write_all(&buf).context(WriteOutputSnafu)?;
@@ -906,13 +929,17 @@ fn decode_file_atomic<O: Observer>(
             // No fsync before persist: per-file sync_all costs ~40% small-file
             // throughput. rename is atomic; the tool is idempotent (re-run recovers).
             let _ = temp_file.as_file().set_permissions(metadata.permissions());
-            temp_file.persist(path).context(PersistTempSnafu { path })?;
+            temp_file
+                .persist(&target)
+                .context(PersistTempSnafu { path: &target })?;
         }
         return Ok(FileOutcome {
             changed: outcome.changed,
         });
     }
 
+    let target = resolve_write_target(path)?;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let mmap = unsafe { MmapOptions::new().map(&file).context(ReadInputSnafu)? };
     #[cfg(unix)]
     let _ = mmap.advise(memmap2::Advice::Sequential);
@@ -931,7 +958,9 @@ fn decode_file_atomic<O: Observer>(
     if changed {
         // No fsync: see small-file path above.
         let _ = temp_file.as_file().set_permissions(metadata.permissions());
-        temp_file.persist(path).context(PersistTempSnafu { path })?;
+        temp_file
+            .persist(&target)
+            .context(PersistTempSnafu { path: &target })?;
     }
     Ok(FileOutcome { changed })
 }
@@ -1406,6 +1435,98 @@ mod tests {
             fs::metadata(&t1).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_decode_file_atomic_follows_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let target = nested.join("target.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&target, "https://a.com/%E5%A4%A9").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("nested/target.txt", &link).unwrap();
+
+        let outcome = decode_file(&link, &FileOptions::new()).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "https://a.com/天");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "https://a.com/天");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("nested/target.txt")
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_decode_file_atomic_follows_symlink_chain() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let target = nested.join("target.txt");
+        let mid = nested.join("mid.txt");
+        let link = dir.path().join("link.txt");
+        let content = "prefix https://a.com/%E5%A4%A9 suffix\n".repeat(12000);
+        fs::write(&target, &content).unwrap();
+        symlink("target.txt", &mid).unwrap();
+        symlink("nested/mid.txt", &link).unwrap();
+
+        let outcome = decode_file(&link, &FileOptions::new()).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "prefix https://a.com/天 suffix\n".repeat(12000)
+        );
+        for path in [&link, &mid] {
+            assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_decode_file_broken_symlink_reports_open_input() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("broken.txt");
+        symlink("missing.txt", &link).unwrap();
+
+        let err = decode_file(&link, &FileOptions::new()).unwrap_err();
+        assert!(matches!(err, Error::OpenInput { .. }), "{err:?}");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn test_decode_file_atomic_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.txt");
+        fs::write(&path, "https://a.com/%E5%A4%A9").unwrap();
+
+        let outcome = decode_file(&path, &FileOptions::new()).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "https://a.com/天");
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_file());
     }
 
     #[test]

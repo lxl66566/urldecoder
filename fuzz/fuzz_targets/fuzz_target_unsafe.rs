@@ -11,7 +11,8 @@ use urldecoder::{
 use urlencoding::decode;
 
 static REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"https?://[-A-Za-z0-9+&@#/%?=~_|!:,.;]+[-A-Za-z0-9+&@#/%=~_|]"#).unwrap()
+    // Body may be empty before the final end-char; the library also matches a single-char body.
+    Regex::new(r#"https?://[-A-Za-z0-9+&@#/%?=~_|!:,.;]*[-A-Za-z0-9+&@#/%=~_|]"#).unwrap()
 });
 static HTTP_FINDER: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"http"));
 

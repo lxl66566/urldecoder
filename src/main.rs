@@ -8,7 +8,7 @@ use std::{
 use clap::{ArgAction, Parser};
 use glob::glob;
 use rayon::prelude::*;
-use snafu::ResultExt;
+use snafu::{ResultExt, whatever};
 use urldecoder::{
     DecodeOptions, FileOptions, Observer, SpaceMode, decode_file, decode_file_with_observer,
 };
@@ -143,6 +143,7 @@ fn process_directory(
 
     let processed_count = AtomicUsize::new(0);
     let changed_count = AtomicUsize::new(0);
+    let failed_count = AtomicUsize::new(0);
 
     paths.par_iter().for_each(|path| {
         let result = if quiet {
@@ -161,17 +162,22 @@ fn process_directory(
                     }
                 }
             },
-            Err(e) => eprintln!("ERROR processing {}: {}", path.display(), e),
+            Err(e) => {
+                failed_count.fetch_add(1, Ordering::Relaxed);
+                eprintln!("ERROR processing {}: {}", path.display(), e);
+            },
         }
     });
 
-    println!(
-        "Processed {} files, {} files changed.",
-        processed_count.load(Ordering::Relaxed),
-        changed_count.load(Ordering::Relaxed)
-    );
-
-    Ok(())
+    let processed = processed_count.load(Ordering::Relaxed);
+    let changed = changed_count.load(Ordering::Relaxed);
+    let failed = failed_count.load(Ordering::Relaxed);
+    if failed == 0 {
+        println!("Processed {processed} files, {changed} files changed.");
+        return Ok(());
+    }
+    println!("Processed {processed} files, {changed} files changed, {failed} files failed.");
+    whatever!("Failed to process {failed} file(s)")
 }
 
 #[cfg(all(test, feature = "bin"))]
@@ -267,6 +273,28 @@ mod tests {
 
         let expected = decode_str(test_str, &DecodeOptions::new()).unwrap();
         assert_eq!(fs::read_to_string(&t1).unwrap(), expected);
+    }
+
+    #[test]
+    fn failing_file_reports_error_and_continues_processing() {
+        let temp = TempDir::new().unwrap();
+        let good = temp.path().join("good.txt");
+        let bad = temp.path().join("bad.txt");
+        fs::write(&good, "https://a.com/%41").unwrap();
+        fs::write(&bad, "https://a.com/%ZZ").unwrap();
+
+        let options = FileOptions::new().with_decode(DecodeOptions::new().with_strict(true));
+        let err = process_directory(
+            &[temp.path().join("**/*").to_string_lossy().to_string()],
+            &[],
+            &options,
+            true,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "Failed to process 1 file(s)");
+        assert_eq!(fs::read_to_string(&good).unwrap(), "https://a.com/A");
+        assert_eq!(fs::read_to_string(&bad).unwrap(), "https://a.com/%ZZ");
     }
 
     #[test]

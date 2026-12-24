@@ -56,9 +56,15 @@ Findings, rejected attempts, and audit notes from rounds 1 and 2.
 - `CharSet::insert` is now `const fn`, matching the const constructors and `union`.
 - Fuzz harness now checks `plus_as_space`, strict-versus-lenient agreement, custom prefix and charset rules, and chunked `StreamDecoder` agreement with whole-buffer decoding.
 
+## Fuzz findings
+
+- Fuzz reference regex required at least two URL body bytes after `://`; the library also matches single-byte bodies such as `http://+`, which surfaced under `plus_as_space`. The reference pattern now uses `*` for the body class.
+- Fuzz found a `CowWriter` correctness bug: decoding `http/https://p6//%25` (or `%25` alone) produces a strict prefix of the input, and positional prefix matching returned `Cow::Borrowed` instead of `Owned`. `finish` now checks that the whole input was matched.
+- Fuzz exposed quadratic custom-prefix scanning: a configured prefix that never occurs was rescanned over the entire remaining input for every URL match, making a 16 MB input appear to hang. Custom prefixes now share one first-byte search (`memchr`/`memchr2`/`memchr3`, or a `CharSet` scan for many first bytes) and validate prefixes at each candidate.
+
 ## Open follow-ups
 
 - `decode_files` atomic concurrency for many small files sharing one directory could be capped adaptively, but size-aware scheduling is needed to avoid mixed-size load imbalance.
 - `DECODED_BUF_SIZE` and the 128 KiB `HEX_PAIR_MAP` cache behavior should be revisited on diverse real-world corpora.
-- Default http/https scanner still dominates `slice_to_sink` samples; colon-dense benchmark coverage is missing.
+- Default http/https scanner still dominates `slice_to_sink` samples; colon-dense benchmark coverage is tracked separately.
 - `process_directory` prints per-file decode errors to stderr and still returns `Ok(())`; decide whether any failure should change the exit status.
